@@ -1229,7 +1229,10 @@ function buildClinicalSourceData(alchRows) {
   const alchemicalSequence = entries.map(r => {
     const alch = r.alch || {};
     const ind = r.individuation || {};
-    return `[${r.entry_type||'dream'}] ${r.date||''} — ${alch.primary||'unmapped'}${alch.secondary?'/'+alch.secondary:''}${alch.transition?' (transition)':''}${ind.threshold_crossed?' | THRESHOLD: '+ind.threshold_description:''}`;
+    const signals = ind.threshold_signals || {};
+    const confirmedSignals = ['somatic_confirmed','behavioral_echo','symbolic_closure','language_shift'].filter(k => signals[k]).join('+');
+    return `[${r.entry_type||'dream'}] ${r.date||''} — ${alch.primary||'unmapped'}${alch.secondary?'/'+alch.secondary:''}${alch.transition?' (transition)':''}${ind.threshold_crossed?' | THRESHOLD: '+ind.threshold_description+(confirmedSignals?' ['+confirmedSignals+']':''):''}`;
+
   }).join('\n');
 
   // All memoryRecords — trimmed to fields Prompt One actually uses
@@ -1256,6 +1259,7 @@ function buildClinicalSourceData(alchRows) {
       alch_transition: r.alch ? r.alch.transition : false,
       threshold_crossed: r.individuation ? r.individuation.threshold_crossed : false,
       threshold_description: r.individuation ? r.individuation.threshold_description : null,
+      threshold_signals: r.individuation ? (r.individuation.threshold_signals || null) : null,
       images,
       figures,
       somatic_summary: r.somatic_summary || null,
@@ -1293,10 +1297,17 @@ function buildClinicalSourceData(alchRows) {
     .map(r => ({ date: r.date || r.created_at, question: r.open_question }));
 
   // Integration gap indicator
-  // Conceptual articulation: proxy = individuation markers with threshold descriptions and open question richness
-  const thresholdCount = entries.filter(r => r.individuation && r.individuation.threshold_crossed).length;
+  // Threshold metabolization: weight each crossing by how many of its 4 signals are confirmed
+  // 0 signals = recognized (weight 0.25), 1-2 = partial (weight 0.5-0.75), 3-4 = metabolized (weight 1.0)
+  const thresholdEntries = entries.filter(r => r.individuation && r.individuation.threshold_crossed);
+  const thresholdCount = thresholdEntries.length;
+  const thresholdWeight = thresholdEntries.reduce((sum, r) => {
+    const signals = r.individuation.threshold_signals || {};
+    const confirmed = ['somatic_confirmed','behavioral_echo','symbolic_closure','language_shift'].filter(k => signals[k]).length;
+    return sum + (confirmed === 0 ? 0.25 : confirmed <= 2 ? 0.25 + confirmed * 0.25 : 1.0);
+  }, 0);
   const questionRichness = openQuestions.length;
-  const conceptualScore = Math.min(100, (thresholdCount * 15) + (questionRichness * 5) + (entries.length * 2));
+  const conceptualScore = Math.min(100, (thresholdWeight * 15) + (questionRichness * 5) + (entries.length * 2));
   // Somatic metabolization: proxy = how often somatic locations shift vs repeat
   const somaticEntries = entries.filter(r => r.somatic_summary && r.somatic_summary.trim());
   const somaticShift = somaticEntries.length > 1 ? Math.min(100, somaticEntries.length * 10) : 0;
@@ -1312,7 +1323,9 @@ function buildClinicalSourceData(alchRows) {
     openQuestions: JSON.stringify(openQuestions, null, 2),
     integrationGap,
     conceptualScore,
-    somaticMetabolizationScore: somaticShift
+    somaticMetabolizationScore: somaticShift,
+    thresholdCount,
+    thresholdMetabolizationScore: Math.round((thresholdWeight / Math.max(1, thresholdCount)) * 100)
   };
 }
 
