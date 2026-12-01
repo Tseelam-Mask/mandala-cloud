@@ -658,23 +658,81 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       alchemical: r.alchemical,
     }));
 
-    // Last pattern reading — most recent session with a record
-    const prRow = await db.query(
+    // Pattern reading sessions — aggregate open threads across all sessions
+    const allSessionsRow = await db.query(
       `SELECT record, updated_at FROM map_reading_sessions
        WHERE user_id=$1 AND record IS NOT NULL
-       ORDER BY updated_at DESC LIMIT 1`,
+       ORDER BY updated_at DESC`,
       [req.userId]
     );
+
     let lastPatternReading = null;
-    if (prRow.rows.length) {
-      const rec = prRow.rows[0].record;
+    let openThreads = { openQuestions: [], unmetArrivals: [] };
+
+    if (allSessionsRow.rows.length) {
+      // Most recent session for the named insight / epigraph (unchanged)
+      const latestRec = allSessionsRow.rows[0].record;
       lastPatternReading = {
-        date: prRow.rows[0].updated_at,
-        whatWasNamed: rec.what_was_named || null,
-        dreamerInsight: rec.dreamer_insight || null,
-        openQuestions: rec.open_questions || [],
-        alchemicalStage: rec.alchemical_stage_observed || null,
-        archetypalMovement: rec.archetypal_movement || null,
+        date: allSessionsRow.rows[0].updated_at,
+        whatWasNamed: latestRec.what_was_named || null,
+        dreamerInsight: latestRec.dreamer_insight || null,
+        openQuestions: latestRec.open_questions || [],
+        alchemicalStage: latestRec.alchemical_stage_observed || null,
+        archetypalMovement: latestRec.archetypal_movement || null,
+      };
+
+      // Cross-session thread aggregation with recency weighting
+      // Weight: index 0 (most recent) = 1.0, index 1 = 0.75, index 2 = 0.5, older = 0.25
+      const sessionWeights = [1.0, 0.75, 0.5];
+      const qMap = new Map(); // key → { text, weight, sessionDates[], mostRecent }
+      const aMap = new Map();
+
+      allSessionsRow.rows.forEach((row, idx) => {
+        const rec = row.record;
+        const w = sessionWeights[idx] ?? 0.25;
+        const sessionDate = row.updated_at;
+
+        (rec.open_questions || []).forEach(q => {
+          if (!q || !q.trim()) return;
+          const key = q.trim().toLowerCase().slice(0, 60);
+          const existing = qMap.get(key);
+          if (existing) {
+            existing.weight += w;
+            existing.sessionDates.push(sessionDate);
+          } else {
+            qMap.set(key, { text: q.trim(), weight: w, sessionDates: [sessionDate], mostRecent: sessionDate });
+          }
+        });
+
+        (rec.unmet_arrivals || []).forEach(a => {
+          if (!a || !a.trim()) return;
+          const key = a.trim().toLowerCase().slice(0, 60);
+          const existing = aMap.get(key);
+          if (existing) {
+            existing.weight += w;
+            existing.sessionDates.push(sessionDate);
+          } else {
+            aMap.set(key, { text: a.trim(), weight: w, sessionDates: [sessionDate], mostRecent: sessionDate });
+          }
+        });
+      });
+
+      // Surface threads that are persistent (2+ sessions) or recent enough (weight >= 0.5)
+      // Single-appearance threads from more than 2 sessions ago are dropped
+      const sortByWeight = map => Array.from(map.values())
+        .filter(t => t.sessionDates.length >= 2 || t.weight >= 0.5)
+        .sort((a, b) => b.weight - a.weight)
+        .slice(0, 5)
+        .map(t => ({
+          text: t.text,
+          sessionCount: t.sessionDates.length,
+          mostRecent: t.mostRecent,
+          persistent: t.sessionDates.length >= 2,
+        }));
+
+      openThreads = {
+        openQuestions: sortByWeight(qMap),
+        unmetArrivals: sortByWeight(aMap),
       };
     }
 
@@ -700,6 +758,7 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       })),
       entryBreakdown: entryRows.rows,
       lastPatternReading,
+      openThreads,
     });
   } catch(e) {
     console.error('Longitudinal brief error:', e);
