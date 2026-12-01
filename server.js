@@ -166,6 +166,13 @@ async function initDB() {
         ALTER TABLE users ADD COLUMN receptivity_profile JSONB;
       END IF;
     END $$;
+    -- Symbol families: psychic complexes recognized across different surface forms
+    -- Map from family name → { members[], confirmed, first_linked, integration_direction }
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='users' AND column_name='symbol_families') THEN
+        ALTER TABLE users ADD COLUMN symbol_families JSONB DEFAULT '{}'::jsonb;
+      END IF;
+    END $$;
   `);
   console.log('Database ready');
 }
@@ -723,6 +730,126 @@ async function computeReceptivityProfile(userId) {
   return profile;
 }
 
+// ── Symbol family accumulation ────────────────────────────────────────────────
+// Called after each Pass 2 extraction with the symbolic_lineage_connections
+// the extraction model proposed. Uses Haiku to classify same/related/new
+// against existing family names before writing.
+
+async function updateSymbolFamilies(userId, lineageConnections) {
+  if (!lineageConnections || lineageConnections.length === 0) return null;
+
+  // Load current families from DB
+  const userRow = await db.query('SELECT symbol_families FROM users WHERE id=$1', [userId]);
+  const families = userRow.rows[0]?.symbol_families || {};
+
+  const existingNames = Object.keys(families);
+
+  for (const conn of lineageConnections) {
+    if (!conn.symbol || !conn.proposed_family) continue;
+    // Only act on high or medium confidence proposals
+    if (conn.confidence === 'low') continue;
+
+    const proposedFamily = conn.proposed_family.trim();
+    const symbolName = conn.symbol.trim();
+    const basis = conn.basis || '';
+
+    if (existingNames.length === 0) {
+      // First family — create directly
+      families[proposedFamily] = {
+        members: [symbolName],
+        confirmed: false,
+        first_linked: new Date().toISOString(),
+        integration_direction: null,
+      };
+      existingNames.push(proposedFamily);
+      continue;
+    }
+
+    // Ask Haiku: does this proposed family name refer to an existing one?
+    const classifierPrompt = `You are classifying a proposed symbolic family name against an existing list.
+
+Existing family names:
+${existingNames.map((n, i) => `${i + 1}. "${n}"`).join('\n')}
+
+Proposed new family name: "${proposedFamily}"
+Symbol being added: "${symbolName}"
+Analyst basis: "${basis}"
+
+Respond with ONLY valid JSON in one of these three shapes:
+{"result": "same", "existing": "<exact existing name>"}
+{"result": "related", "existing": "<closest existing name>", "distinction": "<one sentence>"}
+{"result": "new"}
+
+"same" = this proposed name refers to the same psychic complex as an existing family (different wording, same content).
+"related" = overlapping but meaningfully distinct complexes — keep separate.
+"new" = genuinely distinct, no existing family covers it.`;
+
+    let classification = { result: 'new' };
+    try {
+      const raw = await anthropic.messages.create({
+        model: 'claude-haiku-4-5',
+        max_tokens: 80,
+        messages: [{ role: 'user', content: classifierPrompt }],
+      });
+      const text = raw.content[0]?.text?.trim() || '';
+      classification = JSON.parse(text);
+    } catch (e) {
+      console.warn('[SymbolFamilies] Haiku classifier failed:', e.message);
+      // Default: treat as new rather than merging wrongly
+      classification = { result: 'new' };
+    }
+
+    if (classification.result === 'same' && classification.existing && families[classification.existing]) {
+      // Add symbol to existing family
+      const fam = families[classification.existing];
+      if (!fam.members.includes(symbolName)) {
+        fam.members.push(symbolName);
+      }
+    } else if (classification.result === 'new') {
+      // Create new unconfirmed family
+      if (!families[proposedFamily]) {
+        families[proposedFamily] = {
+          members: [symbolName],
+          confirmed: false,
+          first_linked: new Date().toISOString(),
+          integration_direction: null,
+        };
+        existingNames.push(proposedFamily);
+      } else {
+        // Name already exists — just add the symbol
+        if (!families[proposedFamily].members.includes(symbolName)) {
+          families[proposedFamily].members.push(symbolName);
+        }
+      }
+    }
+    // "related" — log but do not merge; keep families separate
+    // (future: could store a lineage_links field for the confirmation UI)
+  }
+
+  // Persist updated families
+  await db.query(
+    'UPDATE users SET symbol_families=$1 WHERE id=$2',
+    [JSON.stringify(families), userId]
+  ).catch(err => console.error('[SymbolFamilies] DB write failed:', err));
+
+  return families;
+}
+
+// POST /api/symbols/lineage — receive lineage connections from Pass 2 extraction
+app.post('/api/symbols/lineage', authMiddleware, async (req, res) => {
+  try {
+    const { lineageConnections } = req.body;
+    if (!Array.isArray(lineageConnections)) {
+      return res.status(400).json({ error: 'lineageConnections must be an array' });
+    }
+    const families = await updateSymbolFamilies(req.userId, lineageConnections);
+    res.json({ symbolFamilies: families });
+  } catch (err) {
+    console.error('[SymbolFamilies] lineage endpoint error:', err);
+    res.status(500).json({ error: 'internal' });
+  }
+});
+
 // ── GET /api/longitudinal/brief — living cross-entry brief for Oracle ──────────
 app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
   try {
@@ -1009,6 +1136,45 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
     echoedQuestions.sort((a, b) =>
       new Date(b.mostRecentReturn?.mostRecent || 0) - new Date(a.mostRecentReturn?.mostRecent || 0));
 
+    // ── Symbol families: read from users table, compute family-level arcs ─────
+    const familiesRow = await db.query('SELECT symbol_families FROM users WHERE id=$1', [req.userId]);
+    const symbolFamilies = familiesRow.rows[0]?.symbol_families || {};
+
+    // Build family-level arcs: aggregate individual member arcs per family
+    const familyArcs = [];
+    for (const [familyName, fam] of Object.entries(symbolFamilies)) {
+      if (!fam.members || fam.members.length === 0) continue;
+      const memberArcs = evolutionArcs.filter(arc =>
+        fam.members.some(m => m.toLowerCase().trim() === arc.symbol.toLowerCase().trim())
+      );
+      if (memberArcs.length === 0) continue;
+
+      // Aggregate: use most extreme rankDelta among members as the family signal
+      const maxArc = memberArcs.reduce((best, arc) =>
+        Math.abs(arc.rankDelta) > Math.abs(best.rankDelta) ? arc : best
+      );
+      const totalAppearances = memberArcs.reduce((sum, arc) => sum + arc.count, 0);
+
+      // Most recent state across all members
+      const mostRecentMember = memberArcs.reduce((latest, arc) => {
+        const latestRank = ENGAGEMENT_RANK[latest.mostRecent] ?? 2;
+        const arcRank = ENGAGEMENT_RANK[arc.mostRecent] ?? 2;
+        return arcRank > latestRank ? arc : latest;
+      });
+
+      familyArcs.push({
+        familyName,
+        confirmed: fam.confirmed || false,
+        members: fam.members,
+        memberArcs: memberArcs.map(a => ({ symbol: a.symbol, direction: a.direction, mostRecent: a.mostRecent })),
+        direction: maxArc.direction,
+        mostRecentState: mostRecentMember.mostRecent,
+        totalAppearances,
+        rankDelta: maxArc.rankDelta,
+      });
+    }
+    familyArcs.sort((a, b) => Math.abs(b.rankDelta) - Math.abs(a.rankDelta));
+
     res.json({
       success: true,
       period: `${days} days`,
@@ -1035,6 +1201,8 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       receptivityProfile,
       evolutionArcs: evolutionArcs.slice(0, 6),
       echoedQuestions: echoedQuestions.slice(0, 3),
+      symbolFamilies,
+      familyArcs: familyArcs.slice(0, 4),
     });
   } catch(e) {
     console.error('Longitudinal brief error:', e);
