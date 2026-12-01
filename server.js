@@ -882,6 +882,133 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
     const receptivityProfile = await computeReceptivityProfile(req.userId)
       .catch(err => { console.error('receptivity profile error:', err); return null; });
 
+    // ── Integration tracking: symbol/figure engagement arc ───────────────────
+    // For each recurring symbol, compare engagement_level across time.
+    // Shows whether relationship to the image has deepened, defended, or stalled.
+    const ENGAGEMENT_RANK = {
+      'never_addressed': 0, 'avoided': 1, 'observed_not_engaged': 2,
+      'partially_metabolized': 3, 'active_relationship': 4,
+    };
+
+    // Pull all entries in chronological order with their images and figures
+    const arcEntryRows = await db.query(`
+      SELECT id, created_at,
+             stages->'memoryRecord'->'images' AS images,
+             stages->'memoryRecord'->'figures' AS figures
+      FROM dreams
+      WHERE user_id=$1 AND stages->'memoryRecord' IS NOT NULL
+      ORDER BY created_at ASC
+    `, [req.userId]);
+
+    // Build per-symbol chronological engagement list
+    const symbolTimeline = new Map(); // symbol → [{date, engagement, entryId}]
+    const figureTimeline = new Map(); // figure name → [{date, state, entryId}]
+
+    for (const row of arcEntryRows.rows) {
+      const images  = Array.isArray(row.images)  ? row.images  : (row.images  ? JSON.parse(row.images)  : []);
+      const figures = Array.isArray(row.figures) ? row.figures : (row.figures ? JSON.parse(row.figures) : []);
+
+      for (const img of images) {
+        if (!img.symbol || !img.engagement_level) continue;
+        const key = img.symbol.toLowerCase().trim();
+        if (!symbolTimeline.has(key)) symbolTimeline.set(key, []);
+        symbolTimeline.get(key).push({ date: row.created_at, engagement: img.engagement_level, entryId: row.id });
+      }
+      for (const fig of figures) {
+        if (!fig.name || !fig.relationship_state) continue;
+        const key = fig.name.toLowerCase().trim();
+        if (!figureTimeline.has(key)) figureTimeline.set(key, []);
+        figureTimeline.get(key).push({ date: row.created_at, state: fig.relationship_state, entryId: row.id });
+      }
+    }
+
+    // Compute arc for symbols appearing 2+ times where engagement has changed
+    const evolutionArcs = [];
+    for (const [symbol, appearances] of symbolTimeline) {
+      if (appearances.length < 2) continue;
+      const earliest = appearances[0].engagement;
+      const mostRecent = appearances[appearances.length - 1].engagement;
+      const earliestRank = ENGAGEMENT_RANK[earliest] ?? 2;
+      const recentRank = ENGAGEMENT_RANK[mostRecent] ?? 2;
+      if (earliestRank === recentRank) continue; // no movement, skip
+      evolutionArcs.push({
+        symbol,
+        kind: 'image',
+        earliest,
+        mostRecent,
+        count: appearances.length,
+        direction: recentRank > earliestRank ? 'integrating' : 'defended',
+        rankDelta: recentRank - earliestRank,
+      });
+    }
+    for (const [name, appearances] of figureTimeline) {
+      if (appearances.length < 2) continue;
+      const earliest = appearances[0].state;
+      const mostRecent = appearances[appearances.length - 1].state;
+      const earliestRank = ENGAGEMENT_RANK[earliest] ?? 2;
+      const recentRank = ENGAGEMENT_RANK[mostRecent] ?? 2;
+      if (earliestRank === recentRank) continue;
+      evolutionArcs.push({
+        symbol: name,
+        kind: 'figure',
+        earliest,
+        mostRecent,
+        count: appearances.length,
+        direction: recentRank > earliestRank ? 'integrating' : 'defended',
+        rankDelta: recentRank - earliestRank,
+      });
+    }
+    // Sort by absolute movement magnitude, then by integration direction
+    evolutionArcs.sort((a, b) => Math.abs(b.rankDelta) - Math.abs(a.rankDelta));
+
+    // ── Oracle question echo: questions the psyche has begun answering ────────
+    // For each oracle_question_left_open, find which symbols were present in that entry.
+    // Then check if those symbols appear in entries dated after the question.
+    const questionRows = await db.query(`
+      SELECT id, created_at,
+             stages->>'oracle_question_left_open' AS oracle_question,
+             stages->'memoryRecord'->'images' AS images
+      FROM dreams
+      WHERE user_id=$1
+        AND stages->>'oracle_question_left_open' IS NOT NULL
+        AND stages->>'oracle_question_left_open' != ''
+      ORDER BY created_at ASC
+    `, [req.userId]);
+
+    const echoedQuestions = [];
+    for (const qRow of questionRows.rows) {
+      const question = qRow.oracle_question?.trim();
+      if (!question || question.length < 10) continue;
+
+      const qImages = Array.isArray(qRow.images) ? qRow.images : (qRow.images ? JSON.parse(qRow.images) : []);
+      const questionSymbols = qImages.map(img => img.symbol?.toLowerCase().trim()).filter(Boolean);
+      if (!questionSymbols.length) continue;
+
+      // Find appearances of those symbols in entries after this question was asked
+      const returnedSymbols = [];
+      for (const sym of questionSymbols) {
+        const timeline = symbolTimeline.get(sym) || [];
+        const laterAppearances = timeline.filter(a => new Date(a.date) > new Date(qRow.created_at));
+        if (laterAppearances.length) {
+          returnedSymbols.push({ symbol: sym, returnCount: laterAppearances.length,
+            mostRecent: laterAppearances[laterAppearances.length - 1].date });
+        }
+      }
+      if (!returnedSymbols.length) continue;
+
+      echoedQuestions.push({
+        question,
+        askedAt: qRow.created_at,
+        returnedSymbols,
+        // The most recently returned symbol — what the psyche brought back most recently
+        mostRecentReturn: returnedSymbols.sort((a, b) =>
+          new Date(b.mostRecent) - new Date(a.mostRecent))[0],
+      });
+    }
+    // Most recently echoed first (the psyche's most active response to Oracle questions)
+    echoedQuestions.sort((a, b) =>
+      new Date(b.mostRecentReturn?.mostRecent || 0) - new Date(a.mostRecentReturn?.mostRecent || 0));
+
     res.json({
       success: true,
       period: `${days} days`,
@@ -906,6 +1033,8 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       lastPatternReading,
       openThreads,
       receptivityProfile,
+      evolutionArcs: evolutionArcs.slice(0, 6),
+      echoedQuestions: echoedQuestions.slice(0, 3),
     });
   } catch(e) {
     console.error('Longitudinal brief error:', e);
