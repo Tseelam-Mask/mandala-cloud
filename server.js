@@ -1912,7 +1912,7 @@ ${src.openQuestions}`;
       },
       body: JSON.stringify({
         model: 'claude-haiku-4-5',
-        max_tokens: 8096,
+        max_tokens: 2048,
         messages: [{ role: 'user', content: promptOne }]
       })
     });
@@ -2086,7 +2086,7 @@ ${src.openQuestions}`;
     const p1Res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model: 'claude-haiku-4-5', max_tokens: 8096, messages: [{ role: 'user', content: promptOne }] })
+      body: JSON.stringify({ model: 'claude-haiku-4-5', max_tokens: 2048, messages: [{ role: 'user', content: promptOne }] })
     });
     if (!p1Res.ok) throw new Error(`Pattern extraction API error: ${p1Res.status}`);
     const p1Data = await p1Res.json();
