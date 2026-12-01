@@ -160,6 +160,12 @@ async function initDB() {
         ALTER TABLE clinical_briefs ADD COLUMN from_date DATE;
       END IF;
     END $$;
+    -- Receptivity profile: how this person enters the work
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='users' AND column_name='receptivity_profile') THEN
+        ALTER TABLE users ADD COLUMN receptivity_profile JSONB;
+      END IF;
+    END $$;
   `);
   console.log('Database ready');
 }
@@ -581,6 +587,142 @@ app.post('/api/symbols/reindex', authMiddleware, async (req, res) => {
   }
 });
 
+// ── Receptivity profile computation ───────────────────────────────────────────
+// Scores five doorways (0–1) from behavioral signals already in the data.
+// Confidence-dampened when entry count < 5. Cached to users.receptivity_profile.
+async function computeReceptivityProfile(userId) {
+  // Pull all entries with the fields we score against
+  const entryRows = await db.query(`
+    SELECT
+      stages->>'entryType' AS entry_type,
+      stages->'memoryRecord'->'images' AS images,
+      stages->'memoryRecord'->'figures' AS figures,
+      stages->'memoryRecord'->>'somatic_summary' AS somatic_summary,
+      stages->'memoryRecord'->>'oracle_question_left_open' AS oracle_question,
+      stages->'memoryRecord'->'individuation_marker' AS individuation
+    FROM dreams
+    WHERE user_id=$1 AND stages->'memoryRecord' IS NOT NULL
+    ORDER BY created_at ASC
+  `, [userId]);
+
+  // Pull patternsRecord dreamer_insight count (language_shift proxy at session level)
+  const sessionRows = await db.query(`
+    SELECT record->>'dreamer_insight' AS dreamer_insight
+    FROM map_reading_sessions
+    WHERE user_id=$1 AND record IS NOT NULL
+  `, [userId]);
+
+  const entries = entryRows.rows;
+  const entryCount = entries.length;
+
+  // Scores accumulate as 0–1 ratios; we average across entries.
+  let sym = 0, som = 0, nar = 0, rel = 0;
+  let symN = 0, somN = 0, narN = 0, relN = 0;
+
+  for (const e of entries) {
+    const images  = Array.isArray(e.images)  ? e.images  : (e.images  ? JSON.parse(e.images)  : []);
+    const figures = Array.isArray(e.figures) ? e.figures : (e.figures ? JSON.parse(e.figures) : []);
+    const individuation = typeof e.individuation === 'object' && e.individuation !== null
+      ? e.individuation
+      : (e.individuation ? JSON.parse(e.individuation) : {});
+    const signals = individuation.threshold_signals || {};
+
+    // ── Symbolic ──────────────────────────────────────────────────────────────
+    // active_relationship images + language_shift threshold signal
+    if (images.length > 0) {
+      const activeImages = images.filter(img => img.engagement_level === 'active_relationship').length;
+      sym += activeImages / images.length;
+      symN++;
+    }
+    if (signals.language_shift) { sym += 0.5; symN++; }
+
+    // ── Somatic ───────────────────────────────────────────────────────────────
+    // somatic_charge on images + non-empty somatic_summary + feeling entry type
+    if (images.length > 0) {
+      const somaticImages = images.filter(img => img.somatic_charge).length;
+      som += somaticImages / images.length;
+      somN++;
+    }
+    if (e.somatic_summary && e.somatic_summary.trim().length > 10) { som += 1; somN++; }
+    if (e.entry_type === 'feeling') { som += 0.75; somN++; }
+    if (signals.somatic_confirmed) { som += 0.5; somN++; }
+
+    // ── Narrative ─────────────────────────────────────────────────────────────
+    // journal entry type + substantive oracle_question responses
+    if (e.entry_type === 'journal') { nar += 1; narN++; }
+    if (e.oracle_question && e.oracle_question.trim().length > 30) { nar += 1; narN++; }
+
+    // ── Relational ────────────────────────────────────────────────────────────
+    // figure count + active/projected relationship states
+    if (figures.length > 0) {
+      rel += Math.min(figures.length / 3, 1); // 3+ figures = full signal
+      const activeRel = figures.filter(f =>
+        f.relationship_state === 'active_relationship' || f.relationship_state === 'projected'
+      ).length;
+      if (activeRel > 0) { rel += activeRel / figures.length; }
+      relN += 2;
+    }
+  }
+
+  // dreamer_insight across patternsRecord sessions (symbolic + narrative signal)
+  const insightCount = sessionRows.rows.filter(r => r.dreamer_insight && r.dreamer_insight.trim().length > 10).length;
+  if (insightCount > 0) {
+    sym += Math.min(insightCount / 3, 1) * 0.5;
+    symN++;
+    nar += Math.min(insightCount / 3, 1) * 0.3;
+    narN++;
+  }
+
+  // Normalize doorway scores to 0–1
+  const rawSymbolic  = symN > 0 ? Math.min(sym / symN, 1) : 0.5;
+  const rawSomatic   = somN > 0 ? Math.min(som / somN, 1) : 0.5;
+  const rawNarrative = narN > 0 ? Math.min(nar / narN, 1) : 0.5;
+  const rawRelational = relN > 0 ? Math.min(rel / relN, 1) : 0.5;
+
+  // Sparse: inverse of average engagement across other doorways
+  const avgEngagement = (rawSymbolic + rawSomatic + rawNarrative + rawRelational) / 4;
+  const rawSparse = Math.max(0, 1 - avgEngagement);
+
+  // Confidence dampening: fewer than 5 entries pulls all scores toward 0.5
+  const confidence = Math.min(entryCount / 5, 1.0);
+  const dampen = s => 0.5 + (s - 0.5) * confidence;
+
+  const doorways = {
+    symbolic:   parseFloat(dampen(rawSymbolic).toFixed(3)),
+    somatic:    parseFloat(dampen(rawSomatic).toFixed(3)),
+    narrative:  parseFloat(dampen(rawNarrative).toFixed(3)),
+    relational: parseFloat(dampen(rawRelational).toFixed(3)),
+    sparse:     parseFloat(dampen(rawSparse).toFixed(3)),
+  };
+
+  // primary/secondary only when confidence >= 0.6 (at least 3 entries)
+  let primary = null, secondary = null;
+  if (confidence >= 0.6) {
+    const sorted = Object.entries(doorways).sort((a, b) => b[1] - a[1]);
+    primary   = sorted[0][0];
+    secondary = sorted[1][0];
+    // Sparse as primary means no dominant doorway — treat as null for injection
+    if (primary === 'sparse' && doorways.sparse < 0.65) primary = null;
+  }
+
+  const profile = {
+    computed_at: new Date().toISOString(),
+    entry_count_at_computation: entryCount,
+    doorways,
+    primary,
+    secondary,
+    notes: '',
+  };
+
+  // Cache to users table (fire-and-forget on failure — brief still returns)
+  await db.query(
+    'UPDATE users SET receptivity_profile=$1 WHERE id=$2',
+    [JSON.stringify(profile), userId]
+  ).catch(err => console.error('receptivity_profile cache write failed:', err));
+
+  return profile;
+}
+
 // ── GET /api/longitudinal/brief — living cross-entry brief for Oracle ──────────
 app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
   try {
@@ -736,6 +878,10 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       };
     }
 
+    // Compute and cache receptivity profile (uses whole corpus, not date-windowed)
+    const receptivityProfile = await computeReceptivityProfile(req.userId)
+      .catch(err => { console.error('receptivity profile error:', err); return null; });
+
     res.json({
       success: true,
       period: `${days} days`,
@@ -759,6 +905,7 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       entryBreakdown: entryRows.rows,
       lastPatternReading,
       openThreads,
+      receptivityProfile,
     });
   } catch(e) {
     console.error('Longitudinal brief error:', e);
