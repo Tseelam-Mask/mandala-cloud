@@ -276,8 +276,6 @@ const resetLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 5 });
 app.post('/auth/reset-request', resetLimiter, async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Email required' });
-  // Always return success — don't reveal whether the email exists
-  res.json({ success: true });
   try {
     const result = await db.query('SELECT id FROM users WHERE email = $1', [email.toLowerCase().trim()]);
     const user = result.rows[0];
@@ -293,8 +291,9 @@ app.post('/auth/reset-request', resetLimiter, async (req, res) => {
     );
     const resetUrl = `https://tseelam-mask.github.io/Mandala/?reset=${token}`;
     if (process.env.RESEND_API_KEY) {
+      const fromAddr = process.env.RESEND_FROM || 'onboarding@resend.dev';
       await resend.emails.send({
-        from: 'Mandala <noreply@resend.dev>',
+        from: `Mandala <${fromAddr}>`,
         to: email.toLowerCase().trim(),
         subject: 'Reset your Mandala password',
         html: `
@@ -306,11 +305,16 @@ app.post('/auth/reset-request', resetLimiter, async (req, res) => {
           </div>
         `
       });
+      console.log('[Reset] Email sent to', email);
+      res.json({ success: true });
     } else {
-      console.log('[Reset] Token for', email, ':', token);
+      // No email provider configured — return the URL directly so it can be used
+      console.log('[Reset] No RESEND_API_KEY. Reset URL:', resetUrl);
+      res.json({ success: true, resetUrl });
     }
   } catch (e) {
     console.error('[Reset request error]', e.message);
+    if (!res.headersSent) res.status(500).json({ error: 'Request failed — please try again' });
   }
 });
 
