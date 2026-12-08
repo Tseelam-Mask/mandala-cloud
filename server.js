@@ -5,10 +5,15 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { Pool } = require('pg');
-const { Resend } = require('resend');
 const { router: ephemerisRouter } = require('./ephemeris');
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+let resend = null;
+try {
+  const { Resend } = require('resend');
+  resend = new Resend(process.env.RESEND_API_KEY || 'placeholder');
+} catch(e) {
+  console.warn('[Resend] Package not available, email sending disabled:', e.message);
+}
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -290,7 +295,7 @@ app.post('/auth/reset-request', resetLimiter, async (req, res) => {
       [user.id, token, expiresAt]
     );
     const resetUrl = `https://tseelam-mask.github.io/Mandala/?reset=${token}`;
-    if (process.env.RESEND_API_KEY) {
+    if (process.env.RESEND_API_KEY && resend) {
       const fromAddr = process.env.RESEND_FROM || 'onboarding@resend.dev';
       await resend.emails.send({
         from: `Mandala <${fromAddr}>`,
