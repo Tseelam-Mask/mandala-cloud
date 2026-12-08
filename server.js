@@ -3,8 +3,12 @@ const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const { Pool } = require('pg');
+const { Resend } = require('resend');
 const { router: ephemerisRouter } = require('./ephemeris');
+
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -173,6 +177,15 @@ async function initDB() {
         ALTER TABLE users ADD COLUMN symbol_families JSONB DEFAULT '{}'::jsonb;
       END IF;
     END $$;
+    -- Password reset tokens
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      token TEXT UNIQUE NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
   `);
   console.log('Database ready');
 }
@@ -254,6 +267,74 @@ app.post('/auth/login', authLimiter, async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+// ── Password reset ─────────────────────────────────────────────────────────────
+const resetLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 5 });
+
+app.post('/auth/reset-request', resetLimiter, async (req, res) => {
+  const { email } = req.body;
+  if (!email) return res.status(400).json({ error: 'Email required' });
+  // Always return success — don't reveal whether the email exists
+  res.json({ success: true });
+  try {
+    const result = await db.query('SELECT id FROM users WHERE email = $1', [email.toLowerCase().trim()]);
+    const user = result.rows[0];
+    if (!user) return; // silent — user doesn't exist
+    // Clean up expired/old tokens for this user
+    await db.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [user.id]);
+    // Generate a secure random token
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+    await db.query(
+      'INSERT INTO password_reset_tokens (user_id, token, expires_at) VALUES ($1, $2, $3)',
+      [user.id, token, expiresAt]
+    );
+    const resetUrl = `https://tseelam-mask.github.io/Mandala/?reset=${token}`;
+    if (process.env.RESEND_API_KEY) {
+      await resend.emails.send({
+        from: 'Mandala <noreply@resend.dev>',
+        to: email.toLowerCase().trim(),
+        subject: 'Reset your Mandala password',
+        html: `
+          <div style="font-family:Georgia,serif;max-width:480px;margin:0 auto;color:#3a2810;">
+            <p style="font-size:18px;">Reset your password</p>
+            <p>Click the link below to set a new password. This link expires in 1 hour.</p>
+            <p><a href="${resetUrl}" style="color:#8b2635;">Reset password →</a></p>
+            <p style="font-size:12px;color:#a8844a;">If you didn't request this, ignore this email.</p>
+          </div>
+        `
+      });
+    } else {
+      console.log('[Reset] Token for', email, ':', token);
+    }
+  } catch (e) {
+    console.error('[Reset request error]', e.message);
+  }
+});
+
+app.post('/auth/reset-confirm', resetLimiter, async (req, res) => {
+  const { token, password } = req.body;
+  if (!token || !password) return res.status(400).json({ error: 'Token and new password required' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  try {
+    const result = await db.query(
+      'SELECT * FROM password_reset_tokens WHERE token = $1 AND used = FALSE AND expires_at > NOW()',
+      [token]
+    );
+    const row = result.rows[0];
+    if (!row) return res.status(400).json({ error: 'Reset link is invalid or has expired' });
+    const hash = await bcrypt.hash(password, 12);
+    await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, row.user_id]);
+    await db.query('UPDATE password_reset_tokens SET used = TRUE WHERE id = $1', [row.id]);
+    // Return a fresh login token so user is immediately signed in
+    const userResult = await db.query('SELECT email FROM users WHERE id = $1', [row.user_id]);
+    const email = userResult.rows[0]?.email;
+    res.json({ success: true, token: signToken(row.user_id), email });
+  } catch (e) {
+    console.error('[Reset confirm error]', e.message);
+    res.status(500).json({ error: 'Reset failed — please try again' });
   }
 });
 
