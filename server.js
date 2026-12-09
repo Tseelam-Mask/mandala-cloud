@@ -95,19 +95,61 @@ async function initDB() {
     );
     -- One-time cleanup: pattern-reading pseudo entries no longer indexed
     DELETE FROM symbol_index WHERE entry_type = 'pattern_reading';
-    -- Card game plays (one card per day; kind 'black' = every-third-play deeper reading)
-    CREATE TABLE IF NOT EXISTS card_plays (
+    -- Card game (one card per local day; choice_patterns tally stance per symbol)
+    CREATE TABLE IF NOT EXISTS card_sessions (
       id SERIAL PRIMARY KEY,
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
       play_date DATE NOT NULL,
-      kind TEXT NOT NULL DEFAULT 'card',
-      symbol TEXT,
-      choice TEXT,
+      card_type TEXT,
+      card_symbol TEXT,
+      card_image_key TEXT,
+      choices_offered JSONB,
+      choice_stances JSONB,
+      choice_made TEXT,
+      choice_stance TEXT,
       reflection TEXT,
       gift TEXT,
-      created_at TIMESTAMPTZ DEFAULT NOW(),
-      UNIQUE(user_id, play_date, kind)
+      pattern_card TEXT,
+      drawn_at TIMESTAMPTZ DEFAULT NOW(),
+      played_at TIMESTAMPTZ,
+      moon_sign TEXT,
+      retrograde_flags JSONB,
+      UNIQUE(user_id, play_date)
     );
+    CREATE TABLE IF NOT EXISTS choice_patterns (
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      symbol TEXT NOT NULL,
+      choice TEXT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0,
+      last_chosen_at TIMESTAMPTZ,
+      PRIMARY KEY (user_id, symbol, choice)
+    );
+    CREATE TABLE IF NOT EXISTS pattern_reveals (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      pattern_summary TEXT,
+      pattern_key TEXT,
+      revealed_at TIMESTAMPTZ DEFAULT NOW(),
+      cards_played_at_reveal INTEGER
+    );
+    -- Bring over any plays from the first version of the game
+    DO $$ BEGIN
+      IF to_regclass('card_plays') IS NOT NULL THEN
+        INSERT INTO card_sessions (user_id, play_date, card_type, card_symbol, card_image_key, choices_offered, choice_stances, choice_made, choice_stance, reflection, gift, played_at)
+        SELECT user_id, play_date, 'symbol', symbol, lower(regexp_replace(symbol,'[^a-zA-Z0-9]+','-','g')),
+               '["Approach","Watch","Leave"]'::jsonb, '["toward","beside","away"]'::jsonb,
+               initcap(choice), CASE choice WHEN 'approach' THEN 'toward' WHEN 'watch' THEN 'beside' ELSE 'away' END,
+               reflection, gift, created_at
+          FROM card_plays WHERE kind='card' AND symbol IS NOT NULL
+        ON CONFLICT (user_id, play_date) DO NOTHING;
+        INSERT INTO choice_patterns (user_id, symbol, choice, count, last_chosen_at)
+        SELECT user_id, card_symbol, choice_stance, COUNT(*), MAX(played_at) FROM card_sessions
+         WHERE choice_stance IS NOT NULL AND card_symbol IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM choice_patterns cp WHERE cp.user_id=card_sessions.user_id)
+         GROUP BY user_id, card_symbol, choice_stance;
+        DROP TABLE card_plays;
+      END IF;
+    END $$;
     CREATE TABLE IF NOT EXISTS feedback (
       id SERIAL PRIMARY KEY,
       email TEXT,
@@ -1412,9 +1454,11 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
       FROM dreams WHERE user_id=$1
     `, [req.userId]);
 
+    const cardExtras = await cardBriefExtras(req.userId);
     res.json({
       success: true,
       period: `${days} days`,
+      ...cardExtras,
       focalPacket,
       constellationData,
       onceOnlySymbols,
@@ -1455,165 +1499,318 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
 });
 
 // ── Card game ──────────────────────────────────────────────────────────────────
-// One card a day. The draw is deterministic per user+date so the face-down card
-// never changes under the person. One Haiku call per play (reflection + gift),
-// plus one more every third play (the black card).
-const CARD_CHOICES = ['approach', 'watch', 'leave'];
-
-function _cardHash(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return h >>> 0;
-}
-function _cardRand(seed) {   // mulberry32
-  let a = seed >>> 0;
-  return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+// Draw (Haiku: three choices) → choose (Sonnet: reflection + gift) → pattern card every
+// third session when a genuine choice pattern has accumulated. One card per local day.
 function _validDate(d) { return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d); }
+const _STANCES = ['toward', 'beside', 'away'];
+const _STANCE_WORDS = { toward: 'moved toward it', beside: 'stayed beside it, watching', away: 'stepped away from it' };
+const _ALCH_PLAIN = {
+  nigredo: 'a dark, breaking-down stretch',
+  albedo: 'a clearing, a washing-through',
+  citrinitas: 'a dawning, things becoming clear',
+  rubedo: 'a lived, embodied return'
+};
 
-async function drawCardSymbol(userId, date) {
-  const rows = await db.query(
-    `SELECT symbol, COUNT(DISTINCT entry_id)::int AS n, MAX(created_at) AS last_seen
-       FROM symbol_index
-      WHERE user_id=$1 AND symbol_type IN ('symbol','figure')
-      GROUP BY symbol`, [userId]);
-  if (!rows.rows.length) return null;
-  const recent = await db.query(
-    `SELECT symbol FROM card_plays WHERE user_id=$1 AND kind='card' AND play_date < $2
-      ORDER BY play_date DESC LIMIT 6`, [userId, date]);
-  const skip = new Set(recent.rows.map(r => r.symbol));
-  let pool = rows.rows.filter(r => !skip.has(r.symbol));
-  if (!pool.length) pool = rows.rows;
-  const now = Date.now();
-  const weighted = pool.map(r => {
-    const days = Math.max(0, (now - new Date(r.last_seen).getTime()) / 86400000);
-    const rec = days < 30 ? 1 : days < 90 ? 0.7 : days < 180 ? 0.45 : 0.3;
-    return { symbol: r.symbol, n: r.n, w: (Math.log(1 + r.n) + 0.35) * rec };
-  });
-  const total = weighted.reduce((a, b) => a + b.w, 0);
-  const rand = _cardRand(_cardHash(userId + '|' + date));
-  let x = rand() * total;
-  for (const c of weighted) { x -= c.w; if (x <= 0) return c; }
-  return weighted[weighted.length - 1];
+function _shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
 }
 
-async function cardSymbolFacts(userId, symbol) {
-  const rows = await db.query(
-    `SELECT stages, created_at FROM dreams WHERE user_id=$1 ORDER BY created_at ASC`, [userId]);
-  const eng = { active_relationship: 0, partially_metabolized: 0, observed_not_engaged: 0, unspecified: 0 };
-  let appearances = 0, first = null, last = null;
-  for (const r of rows.rows) {
-    const imgs = (r.stages && r.stages.memoryRecord && r.stages.memoryRecord.images) || [];
-    const hit = imgs.filter(i => i && String(i.symbol || '').trim().toLowerCase() === symbol);
-    const figs = ((r.stages && r.stages.memoryRecord && r.stages.memoryRecord.figures) || [])
-      .filter(f => f && String(f.name || '').trim().toLowerCase() === symbol);
-    if (!hit.length && !figs.length) continue;
-    appearances++;
-    if (!first) first = r.created_at;
-    last = r.created_at;
-    hit.forEach(i => { const k = eng[i.engagement_level] !== undefined ? i.engagement_level : 'unspecified'; eng[k]++; });
-    figs.forEach(f => {
-      const m = { active_relationship: 'active_relationship', projected: 'unspecified', avoided: 'observed_not_engaged' };
-      eng[m[f.relationship_state] || 'unspecified']++;
-    });
-  }
-  return { appearances, first, last, eng };
-}
-
-async function cardHaiku(system, user, maxTokens) {
+async function cardLLM(model, system, user, maxTokens) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) return null;
   try {
     const r = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model: 'claude-haiku-4-5', max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] })
+      body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] })
     });
     const d = await r.json();
-    const raw = (d.content && d.content[0] && d.content[0].text) || '';
-    const m = raw.match(/\{[\s\S]*\}/);
-    return m ? JSON.parse(m[0]) : null;
-  } catch (e) { console.error('cardHaiku error:', e.message); return null; }
+    return (d.content && d.content[0] && d.content[0].text) || null;
+  } catch (e) { console.error('cardLLM error:', e.message); return null; }
+}
+function _parseJSON(raw, open, close) {
+  if (!raw) return null;
+  const a = raw.indexOf(open), b = raw.lastIndexOf(close);
+  if (a < 0 || b <= a) return null;
+  try { return JSON.parse(raw.slice(a, b + 1)); } catch (e) { return null; }
 }
 
-const _CARD_VOICE = `You are the voice of Mandala, a quiet Jungian companion. Plain, warm, exact human language. Second person. No Jungian jargon (no shadow, anima, individuation, archetype, projection, integration). Never invent facts: use only the numbers and history you are given. Never diagnose. Return ONLY valid JSON.`;
+async function cardAlchemicalPosition(userId) {
+  const r = await db.query(
+    `SELECT stages->'memoryRecord'->'alchemical_territory'->>'primary' AS p
+       FROM dreams WHERE user_id=$1 AND stages->'memoryRecord' IS NOT NULL
+      ORDER BY created_at DESC LIMIT 5`, [userId]);
+  const counts = {};
+  r.rows.forEach(x => { if (_ALCH_PLAIN[x.p]) counts[x.p] = (counts[x.p] || 0) + 1; });
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  return top ? _ALCH_PLAIN[top[0]] : 'not yet clear';
+}
+async function cardRecentContext(userId) {
+  const r = await db.query(
+    `SELECT symbol, COUNT(DISTINCT entry_id)::int AS n FROM symbol_index
+      WHERE user_id=$1 AND symbol_type IN ('symbol','figure') AND created_at > NOW() - INTERVAL '30 days'
+      GROUP BY symbol ORDER BY n DESC LIMIT 5`, [userId]);
+  return r.rows.length ? 'Recent entries carry: ' + r.rows.map(x => x.symbol).join(', ') + '.' : 'No recent entries.';
+}
 
-app.get('/api/cards/state', authMiddleware, async (req, res) => {
+function _resolveCardType(symbol, symbolType) {
+  if (symbolType === 'figure') return 'figure';
+  if (/threshold|door|gate|bridge|crossing|stair|portal/.test(symbol)) return 'threshold';
+  return 'symbol';
+}
+
+async function selectTodaysSymbol(userId, date) {
+  const rows = await db.query(
+    `SELECT symbol, MIN(symbol_type) AS symbol_type, COUNT(DISTINCT entry_id)::int AS n, MAX(created_at) AS last_seen
+       FROM symbol_index WHERE user_id=$1 AND symbol_type IN ('symbol','figure') GROUP BY symbol`, [userId]);
+  if (!rows.rows.length) return null;
+  const played = await db.query(
+    `SELECT card_symbol, play_date FROM card_sessions WHERE user_id=$1 AND card_symbol IS NOT NULL`, [userId]);
+  const everPlayed = new Set(played.rows.map(r => r.card_symbol));
+  const cutoff = new Date(date + 'T00:00:00Z').getTime() - 7 * 86400000;
+  const recent = new Set(played.rows.filter(r => new Date(r.play_date).getTime() >= cutoff).map(r => r.card_symbol));
+  let pool = rows.rows.filter(r => !recent.has(r.symbol));
+  if (!pool.length) pool = rows.rows;
+  const now = Date.now();
+  const weighted = pool.map(r => {
+    const days = Math.max(0, (now - new Date(r.last_seen).getTime()) / 86400000);
+    const rec = days < 30 ? 1 : days < 90 ? 0.7 : days < 180 ? 0.45 : 0.3;
+    const fresh = everPlayed.has(r.symbol) ? 1 : 2.5;      // never-played weighs most
+    return { symbol: r.symbol, symbolType: r.symbol_type, n: r.n, w: (Math.log(1 + r.n) + 0.35) * rec * fresh };
+  }).sort((a, b) => b.w - a.w).slice(0, 10);
+  const total = weighted.reduce((a, b) => a + b.w, 0);
+  let x = Math.random() * total;
+  let pick = weighted[weighted.length - 1];
+  for (const c of weighted) { x -= c.w; if (x <= 0) { pick = c; break; } }
+  return { symbol: pick.symbol, cardType: _resolveCardType(pick.symbol, pick.symbolType),
+           imageKey: pick.symbol.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), appearances: pick.n };
+}
+
+async function generateChoices(symbol, cardType, alchemical) {
+  const prompt = `You are writing three choices for a card bearing this image: "${symbol}" (a ${cardType}).
+The person's inner territory right now: ${alchemical}.
+
+Write exactly three choices a person might genuinely have in front of this image.
+Rules:
+- A few words each, a single verb phrase. Concrete and human, never symbolic.
+- All three must be equally valid. No obviously right answer. No heroic option, no obviously avoidant one. Never a test: the person must not be able to guess which one is "the brave one".
+- Each must feel different in the body, different in texture rather than in moral weight.
+- Tag each with a stance: "toward" (moving in), "beside" (staying where they are, looking, listening), or "away" (turning, stepping back, letting it be). Use each stance exactly once.
+
+Return ONLY JSON: [{"text":"...","stance":"toward"},{"text":"...","stance":"beside"},{"text":"...","stance":"away"}]
+Examples of good texture: "Speak to it" / "Stay still" / "Step back"; "Take it" / "Look beneath it" / "Leave it".`;
+  const out = _parseJSON(await cardLLM('claude-haiku-4-5', 'You write spare, human card choices. Return only JSON.', prompt, 200), '[', ']');
+  const ok = Array.isArray(out) && out.length === 3 &&
+    out.every(c => c && typeof c.text === 'string' && c.text.trim().length > 0 && c.text.length <= 40) &&
+    new Set(out.map(c => c.stance)).size === 3 && out.every(c => _STANCES.includes(c.stance));
+  const set = ok ? out.map(c => ({ text: c.text.trim(), stance: c.stance }))
+                 : [{ text: 'Approach', stance: 'toward' }, { text: 'Watch', stance: 'beside' }, { text: 'Leave', stance: 'away' }];
+  return _shuffle(set);
+}
+
+async function cardSymbolFacts(userId, symbol) {
+  const rows = await db.query(`SELECT stages, created_at FROM dreams WHERE user_id=$1 ORDER BY created_at ASC`, [userId]);
+  const eng = { active_relationship: 0, partially_metabolized: 0, observed_not_engaged: 0, unspecified: 0 };
+  let appearances = 0;
+  for (const r of rows.rows) {
+    const rec = r.stages && r.stages.memoryRecord;
+    const imgs = ((rec && rec.images) || []).filter(i => i && String(i.symbol || '').trim().toLowerCase() === symbol);
+    const figs = ((rec && rec.figures) || []).filter(f => f && String(f.name || '').trim().toLowerCase() === symbol);
+    if (!imgs.length && !figs.length) continue;
+    appearances++;
+    imgs.forEach(i => { const k = eng[i.engagement_level] !== undefined ? i.engagement_level : 'unspecified'; eng[k]++; });
+    figs.forEach(f => {
+      const m = { active_relationship: 'active_relationship', avoided: 'observed_not_engaged' };
+      eng[m[f.relationship_state] || 'unspecified']++;
+    });
+  }
+  return { appearances, eng };
+}
+
+async function generateReflectionAndGift(ctx) {
+  const prior = ctx.priorStances.length
+    ? `On earlier cards bearing this image, they ${ctx.priorStances.map(s => _STANCE_WORDS[s]).join('; then ')}.`
+    : 'First time this image has come up as a card.';
+  const prompt = `You are Mandala — a depth mirror for the psyche. You speak as Jung: warm, precise, unhurried.
+
+IMAGE: ${ctx.symbol}
+THEY CHOSE: "${ctx.choiceText}" (they ${_STANCE_WORDS[ctx.stance]})
+THE OTHER TWO CARDS HELD: ${ctx.others.join(', ')}
+IN THEIR DREAM-WORLD: it has appeared in ${ctx.appearances} of their entries; inside those entries they were actively in relationship with it ${ctx.eng.active_relationship}x, partly worked through it ${ctx.eng.partially_metabolized}x, only observed it ${ctx.eng.observed_not_engaged}x.
+CARD HISTORY: ${prior}
+INNER TERRITORY: ${ctx.alchemical}
+RECENT: ${ctx.recent}
+
+Write two things.
+
+REFLECTION — two or three short sentences. It names the pattern without explaining it. Recognition, not analysis: spare, specific, concrete, using only the real numbers above. Never say the choice was right or wrong. No jargon, no theory, no "suggests", "indicates", "possibly", "rooted in", no childhood. Leave it open; do not close it with a conclusion.
+ Analysis (never write this): "Your repeated choice to watch suggests a defensive posture toward the unknown."
+ Reflection (write like this): "Seven times the dragon has appeared. Seven times you have found the vantage point. Something in you is very good at seeing without being seen."
+ If there are no numbers worth naming, stay with the single present moment and the image; do not invent counts.
+
+GIFT — one sentence. Something true that was always there and the choice made receivable. Not a reward, not praise, not advice, not a question. Never about the choice itself; no "because you chose"; no stated cause.
+
+Return ONLY JSON: {"reflection":"...","gift":"..."}`;
+  const out = _parseJSON(await cardLLM('claude-sonnet-4-6', 'You write spare, exact, human sentences. Return only JSON.', prompt, 420), '{', '}');
+  if (out && typeof out.reflection === 'string' && typeof out.gift === 'string' && out.reflection.trim() && out.gift.trim()) {
+    return { reflection: out.reflection.trim(), gift: out.gift.trim() };
+  }
+  return {
+    reflection: `The ${ctx.symbol} has been in ${ctx.appearances} of your entries. Today you ${_STANCE_WORDS[ctx.stance].replace(' it', '')} it.`,
+    gift: 'What keeps arriving has been waiting for you to look.'
+  };
+}
+
+async function checkPatternCardDue(userId, totalPlayed) {
+  const last = await db.query(
+    `SELECT cards_played_at_reveal, pattern_key FROM pattern_reveals WHERE user_id=$1 ORDER BY revealed_at DESC`, [userId]);
+  const lastCount = last.rows.length ? last.rows[0].cards_played_at_reveal : 0;
+  if (totalPlayed - lastCount < 3) return null;
+  const pats = await db.query(
+    `SELECT symbol, choice, count FROM choice_patterns WHERE user_id=$1 ORDER BY count DESC, last_chosen_at DESC`, [userId]);
+  const seen = new Set(last.rows.map(r => r.pattern_key));
+  const dominant = pats.rows.find(p => p.count >= 2 && !seen.has(`${p.symbol}:${p.choice}:${p.count}`));
+  if (!dominant) return null;
+  const key = `${dominant.symbol}:${dominant.choice}:${dominant.count}`;
+  const others = pats.rows.filter(p => p !== dominant).slice(0, 4).map(p => `${p.symbol}: ${_STANCE_WORDS[p.choice]} ${p.count}x`).join('; ') || 'none';
+  const raw = await cardLLM('claude-haiku-4-5', 'You write one spare, human sentence. No jargon, no analysis, no advice. Return only JSON.',
+    `Across their cards, with the image "${dominant.symbol}" the dreamer ${_STANCE_WORDS[dominant.choice]} ${dominant.count} times. Other patterns: ${others}.
+Write one or two short sentences that name this pattern as recognition, not explanation, using only these numbers. Return ONLY JSON: {"text":"..."}`, 150);
+  const out = _parseJSON(raw, '{', '}');
+  const text = (out && typeof out.text === 'string' && out.text.trim()) ||
+    `${dominant.count} times with the ${dominant.symbol}, you ${_STANCE_WORDS[dominant.choice]}.`;
+  await db.query(
+    `INSERT INTO pattern_reveals (user_id, pattern_summary, pattern_key, cards_played_at_reveal) VALUES ($1,$2,$3,$4)`,
+    [userId, text, key, totalPlayed]);
+  return text;
+}
+
+// Brief extras: what the card game has taught Mandala (used by the conversation)
+async function cardBriefExtras(userId) {
+  try {
+    const recent = await db.query(
+      `SELECT card_symbol, choices_offered, choice_made, to_char(play_date,'YYYY-MM-DD') AS date
+         FROM card_sessions WHERE user_id=$1 AND choice_made IS NOT NULL ORDER BY play_date DESC LIMIT 3`, [userId]);
+    const pats = await db.query(
+      `SELECT symbol, choice, count FROM choice_patterns WHERE user_id=$1 AND count >= 2 ORDER BY count DESC LIMIT 6`, [userId]);
+    return {
+      recentCards: recent.rows.map(r => ({ symbol: r.card_symbol, offered: r.choices_offered, chose: r.choice_made, date: r.date })),
+      cardChoicePatterns: pats.rows.map(p => `${p.symbol}: ${_STANCE_WORDS[p.choice]} ${p.count} times`).join('\n')
+    };
+  } catch (e) { return { recentCards: [], cardChoicePatterns: '' }; }
+}
+
+async function _cardTotal(userId) {
+  const r = await db.query(`SELECT COUNT(*)::int AS n FROM card_sessions WHERE user_id=$1 AND choice_made IS NOT NULL`, [userId]);
+  return r.rows[0].n;
+}
+function _cardPublic(row) {
+  return { id: row.id, symbol: row.card_symbol, cardType: row.card_type, imageKey: row.card_image_key, choices: row.choices_offered };
+}
+
+app.get('/api/cards/today', authMiddleware, async (req, res) => {
   const date = req.query.date;
   if (!_validDate(date)) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
   try {
-    const hist = await db.query(
-      `SELECT to_char(play_date,'YYYY-MM-DD') AS date, kind, symbol, choice, reflection, gift
-         FROM card_plays WHERE user_id=$1 ORDER BY play_date ASC, kind ASC`, [req.userId]);
-    const plays = hist.rows.filter(r => r.kind === 'card');
-    const black = hist.rows.filter(r => r.kind === 'black');
-    const today = plays.find(r => r.date === date) || null;
-    let draw = null;
-    if (!today) {
-      const d = await drawCardSymbol(req.userId, date);
-      if (d) draw = { symbol: d.symbol, appearances: d.n };
-    }
-    res.json({ success: true, total: plays.length, today, todayBlack: black.find(r => r.date === date) || null,
-               draw, history: plays.map(p => ({ date: p.date, symbol: p.symbol, choice: p.choice, reflection: p.reflection, gift: p.gift })),
-               black });
+    const r = await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2`, [req.userId, date]);
+    const row = r.rows[0] || null;
+    const total = await _cardTotal(req.userId);
+    if (row && row.choice_made) return res.json({ success: true, available: false, played: { id: row.id }, session: null, total });
+    res.json({ success: true, available: true, session: row ? _cardPublic(row) : null, played: null, total });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/cards/play', authMiddleware, async (req, res) => {
-  const { date, choice } = req.body || {};
-  if (!_validDate(date) || !CARD_CHOICES.includes(choice)) return res.status(400).json({ error: 'date and choice required' });
+app.post('/api/cards/draw', authMiddleware, async (req, res) => {
+  const { date } = req.body || {};
+  if (!_validDate(date)) return res.status(400).json({ error: 'date required' });
   try {
-    const existing = await db.query(`SELECT 1 FROM card_plays WHERE user_id=$1 AND play_date=$2 AND kind='card'`, [req.userId, date]);
-    if (existing.rows.length) return res.status(409).json({ error: 'Already played today' });
-    const d = await drawCardSymbol(req.userId, date);
-    if (!d) return res.status(400).json({ error: 'No cards yet' });
-    const facts = await cardSymbolFacts(req.userId, d.symbol);
-    const prior = await db.query(
-      `SELECT choice FROM card_plays WHERE user_id=$1 AND kind='card' AND symbol=$2`, [req.userId, d.symbol]);
-    const all = await db.query(`SELECT choice FROM card_plays WHERE user_id=$1 AND kind='card'`, [req.userId]);
-    const tally = c => all.rows.filter(r => r.choice === c).length;
-    const appearances = Math.max(facts.appearances, d.n);
+    const ex = await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2`, [req.userId, date]);
+    if (ex.rows[0]) {
+      if (ex.rows[0].choice_made) return res.status(409).json({ error: 'Already played today' });
+      return res.json({ success: true, session: _cardPublic(ex.rows[0]) });
+    }
+    const sel = await selectTodaysSymbol(req.userId, date);
+    if (!sel) return res.status(400).json({ error: 'No cards yet' });
+    const alch = await cardAlchemicalPosition(req.userId);
+    const choices = await generateChoices(sel.symbol, sel.cardType, alch);
+    let moon = null, retro = [];
+    try {
+      const { buildSkySnapshot } = require('./ephemeris');
+      const snap = buildSkySnapshot();
+      moon = snap.planets && snap.planets.moon ? snap.planets.moon.sign : null;
+      retro = Object.values(snap.planets || {}).filter(p => p && p.retrograde).map(p => p.name);
+    } catch (e) { /* sky is optional */ }
+    await db.query(
+      `INSERT INTO card_sessions (user_id, play_date, card_type, card_symbol, card_image_key, choices_offered, choice_stances, moon_sign, retrograde_flags)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (user_id, play_date) DO NOTHING`,
+      [req.userId, date, sel.cardType, sel.symbol, sel.imageKey,
+       JSON.stringify(choices.map(c => c.text)), JSON.stringify(choices.map(c => c.stance)), moon, JSON.stringify(retro)]);
+    const row = (await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2`, [req.userId, date])).rows[0];
+    res.json({ success: true, session: _cardPublic(row) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
-    const userMsg = `The dreamer drew the image "${d.symbol}" and chose to ${choice.toUpperCase()} it (approach = step toward it, watch = stay at a distance and keep seeing, leave = turn away and let it be).
+app.post('/api/cards/choose', authMiddleware, async (req, res) => {
+  const { sessionId, choice } = req.body || {};
+  if (!sessionId || typeof choice !== 'string') return res.status(400).json({ error: 'sessionId and choice required' });
+  try {
+    const r = await db.query(`SELECT * FROM card_sessions WHERE id=$1 AND user_id=$2`, [sessionId, req.userId]);
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ error: 'Card not found' });
+    if (row.choice_made) return res.status(409).json({ error: 'Already played today' });
+    const offered = row.choices_offered || [];
+    const idx = offered.indexOf(choice);
+    if (idx < 0) return res.status(400).json({ error: 'That was not one of the choices' });
+    const stance = (row.choice_stances || [])[idx] || 'beside';
 
-Facts you may use (nothing else):
-- It has appeared in ${appearances} of their entries${facts.first ? `, first ${String(facts.first).slice(0, 10)}, most recently ${String(facts.last).slice(0, 10)}` : ''}.
-- How they related to it inside those entries: actively in relationship ${facts.eng.active_relationship}x, partly worked through ${facts.eng.partially_metabolized}x, only observed ${facts.eng.observed_not_engaged}x, unrecorded ${facts.eng.unspecified}x.
-- Their earlier card choices on this same image: ${prior.rows.length ? prior.rows.map(r => r.choice).join(', ') : 'none'}.
-- Their card choices overall before today: approach ${tally('approach')}, watch ${tally('watch')}, leave ${tally('leave')}.
-
-Write JSON: {"reflection":"two sentences at most — name what the choice means set against the facts, e.g. what the number shows about how they have met this image","gift":"one sentence Mandala has been holding, something that can only be said after this choice; a gentle opening toward going deeper, not a question and not advice"}`;
-    const out = await cardHaiku(_CARD_VOICE, userMsg, 300);
-    const reflection = (out && out.reflection) || `You chose to ${choice} the ${d.symbol}. It has been in ${appearances} of your entries.`;
-    const gift = (out && out.gift) || 'What you did with it today is part of how it keeps arriving.';
+    const facts = await cardSymbolFacts(req.userId, row.card_symbol);
+    const priorRows = await db.query(
+      `SELECT choice_stance FROM card_sessions WHERE user_id=$1 AND card_symbol=$2 AND choice_made IS NOT NULL ORDER BY play_date ASC`,
+      [req.userId, row.card_symbol]);
+    const out = await generateReflectionAndGift({
+      symbol: row.card_symbol, choiceText: choice, stance,
+      others: offered.filter((_, i) => i !== idx),
+      appearances: facts.appearances, eng: facts.eng,
+      priorStances: priorRows.rows.map(p => p.choice_stance).filter(Boolean),
+      alchemical: await cardAlchemicalPosition(req.userId),
+      recent: await cardRecentContext(req.userId)
+    });
 
     await db.query(
-      `INSERT INTO card_plays (user_id, play_date, kind, symbol, choice, reflection, gift) VALUES ($1,$2,'card',$3,$4,$5,$6)`,
-      [req.userId, date, d.symbol, choice, reflection, gift]);
+      `UPDATE card_sessions SET choice_made=$1, choice_stance=$2, reflection=$3, gift=$4, played_at=NOW() WHERE id=$5`,
+      [choice, stance, out.reflection, out.gift, row.id]);
+    await db.query(
+      `INSERT INTO choice_patterns (user_id, symbol, choice, count, last_chosen_at) VALUES ($1,$2,$3,1,NOW())
+       ON CONFLICT (user_id, symbol, choice) DO UPDATE SET count = choice_patterns.count + 1, last_chosen_at = NOW()`,
+      [req.userId, row.card_symbol, stance]);
 
-    const cnt = await db.query(`SELECT COUNT(*)::int AS n FROM card_plays WHERE user_id=$1 AND kind='card'`, [req.userId]);
-    const total = cnt.rows[0].n;
-    let black = null;
-    if (total % 3 === 0) {
-      const plays = await db.query(
-        `SELECT symbol, choice FROM card_plays WHERE user_id=$1 AND kind='card' ORDER BY play_date ASC`, [req.userId]);
-      const list = plays.rows.map(r => `${r.symbol}: ${r.choice}`).join('; ');
-      const bm = `Here is the full history of a dreamer's card choices (image: choice): ${list}.
-Totals: approach ${plays.rows.filter(r => r.choice === 'approach').length}, watch ${plays.rows.filter(r => r.choice === 'watch').length}, leave ${plays.rows.filter(r => r.choice === 'leave').length}.
-Write JSON: {"reading":"two or three sentences naming the deeper pattern visible across these choices — what they keep doing, and what that suggests about how they meet what arrives. Only what the list actually shows; if the list is too short to show a pattern, say what is just beginning to show."}`;
-      const bo = await cardHaiku(_CARD_VOICE, bm, 350);
-      const reading = (bo && bo.reading) || 'Across these cards, one way of meeting what arrives is beginning to show itself.';
-      await db.query(
-        `INSERT INTO card_plays (user_id, play_date, kind, symbol, choice, reflection, gift) VALUES ($1,$2,'black',NULL,NULL,$3,NULL)
-         ON CONFLICT (user_id, play_date, kind) DO NOTHING`, [req.userId, date, reading]);
-      black = { reading };
-    }
-    res.json({ success: true, symbol: d.symbol, reflection, gift, total, black });
+    const total = await _cardTotal(req.userId);
+    let patternCard = null;
+    try { patternCard = await checkPatternCardDue(req.userId, total); } catch (e) { console.error('pattern check:', e.message); }
+    if (patternCard) await db.query(`UPDATE card_sessions SET pattern_card=$1 WHERE id=$2`, [patternCard, row.id]);
+    res.json({ success: true, symbol: row.card_symbol, chosen: choice, reflection: out.reflection, gift: out.gift, patternCard, total });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/cards/spread', authMiddleware, async (req, res) => {
+  try {
+    const r = await db.query(
+      `SELECT id, card_symbol, choice_made, to_char(play_date,'YYYY-MM-DD') AS date, (pattern_card IS NOT NULL) AS has_pattern
+         FROM card_sessions WHERE user_id=$1 AND choice_made IS NOT NULL ORDER BY played_at ASC`, [req.userId]);
+    res.json({ success: true, total: r.rows.length,
+      cards: r.rows.map(x => ({ id: x.id, symbol: x.card_symbol, choice: x.choice_made, date: x.date, hasPattern: x.has_pattern })) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/cards/session/:id', authMiddleware, async (req, res) => {
+  try {
+    const r = await db.query(`SELECT *, to_char(play_date,'YYYY-MM-DD') AS date_s FROM card_sessions WHERE id=$1 AND user_id=$2 AND choice_made IS NOT NULL`, [req.params.id, req.userId]);
+    const x = r.rows[0];
+    if (!x) return res.status(404).json({ error: 'Not found' });
+    res.json({ success: true, session: { id: x.id, symbol: x.card_symbol, offered: x.choices_offered, chose: x.choice_made,
+      reflection: x.reflection, gift: x.gift, patternCard: x.pattern_card, date: x.date_s } });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
