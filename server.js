@@ -95,6 +95,19 @@ async function initDB() {
     );
     -- One-time cleanup: pattern-reading pseudo entries no longer indexed
     DELETE FROM symbol_index WHERE entry_type = 'pattern_reading';
+    -- Card game plays (one card per day; kind 'black' = every-third-play deeper reading)
+    CREATE TABLE IF NOT EXISTS card_plays (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      play_date DATE NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'card',
+      symbol TEXT,
+      choice TEXT,
+      reflection TEXT,
+      gift TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE(user_id, play_date, kind)
+    );
     CREATE TABLE IF NOT EXISTS feedback (
       id SERIAL PRIMARY KEY,
       email TEXT,
@@ -1440,6 +1453,170 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// ── Card game ──────────────────────────────────────────────────────────────────
+// One card a day. The draw is deterministic per user+date so the face-down card
+// never changes under the person. One Haiku call per play (reflection + gift),
+// plus one more every third play (the black card).
+const CARD_CHOICES = ['approach', 'watch', 'leave'];
+
+function _cardHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+function _cardRand(seed) {   // mulberry32
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function _validDate(d) { return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d); }
+
+async function drawCardSymbol(userId, date) {
+  const rows = await db.query(
+    `SELECT symbol, COUNT(DISTINCT entry_id)::int AS n, MAX(created_at) AS last_seen
+       FROM symbol_index
+      WHERE user_id=$1 AND symbol_type IN ('symbol','figure')
+      GROUP BY symbol`, [userId]);
+  if (!rows.rows.length) return null;
+  const recent = await db.query(
+    `SELECT symbol FROM card_plays WHERE user_id=$1 AND kind='card' AND play_date < $2
+      ORDER BY play_date DESC LIMIT 6`, [userId, date]);
+  const skip = new Set(recent.rows.map(r => r.symbol));
+  let pool = rows.rows.filter(r => !skip.has(r.symbol));
+  if (!pool.length) pool = rows.rows;
+  const now = Date.now();
+  const weighted = pool.map(r => {
+    const days = Math.max(0, (now - new Date(r.last_seen).getTime()) / 86400000);
+    const rec = days < 30 ? 1 : days < 90 ? 0.7 : days < 180 ? 0.45 : 0.3;
+    return { symbol: r.symbol, n: r.n, w: (Math.log(1 + r.n) + 0.35) * rec };
+  });
+  const total = weighted.reduce((a, b) => a + b.w, 0);
+  const rand = _cardRand(_cardHash(userId + '|' + date));
+  let x = rand() * total;
+  for (const c of weighted) { x -= c.w; if (x <= 0) return c; }
+  return weighted[weighted.length - 1];
+}
+
+async function cardSymbolFacts(userId, symbol) {
+  const rows = await db.query(
+    `SELECT stages, created_at FROM dreams WHERE user_id=$1 ORDER BY created_at ASC`, [userId]);
+  const eng = { active_relationship: 0, partially_metabolized: 0, observed_not_engaged: 0, unspecified: 0 };
+  let appearances = 0, first = null, last = null;
+  for (const r of rows.rows) {
+    const imgs = (r.stages && r.stages.memoryRecord && r.stages.memoryRecord.images) || [];
+    const hit = imgs.filter(i => i && String(i.symbol || '').trim().toLowerCase() === symbol);
+    const figs = ((r.stages && r.stages.memoryRecord && r.stages.memoryRecord.figures) || [])
+      .filter(f => f && String(f.name || '').trim().toLowerCase() === symbol);
+    if (!hit.length && !figs.length) continue;
+    appearances++;
+    if (!first) first = r.created_at;
+    last = r.created_at;
+    hit.forEach(i => { const k = eng[i.engagement_level] !== undefined ? i.engagement_level : 'unspecified'; eng[k]++; });
+    figs.forEach(f => {
+      const m = { active_relationship: 'active_relationship', projected: 'unspecified', avoided: 'observed_not_engaged' };
+      eng[m[f.relationship_state] || 'unspecified']++;
+    });
+  }
+  return { appearances, first, last, eng };
+}
+
+async function cardHaiku(system, user, maxTokens) {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return null;
+  try {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: 'claude-haiku-4-5', max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] })
+    });
+    const d = await r.json();
+    const raw = (d.content && d.content[0] && d.content[0].text) || '';
+    const m = raw.match(/\{[\s\S]*\}/);
+    return m ? JSON.parse(m[0]) : null;
+  } catch (e) { console.error('cardHaiku error:', e.message); return null; }
+}
+
+const _CARD_VOICE = `You are the voice of Mandala, a quiet Jungian companion. Plain, warm, exact human language. Second person. No Jungian jargon (no shadow, anima, individuation, archetype, projection, integration). Never invent facts: use only the numbers and history you are given. Never diagnose. Return ONLY valid JSON.`;
+
+app.get('/api/cards/state', authMiddleware, async (req, res) => {
+  const date = req.query.date;
+  if (!_validDate(date)) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
+  try {
+    const hist = await db.query(
+      `SELECT to_char(play_date,'YYYY-MM-DD') AS date, kind, symbol, choice, reflection, gift
+         FROM card_plays WHERE user_id=$1 ORDER BY play_date ASC, kind ASC`, [req.userId]);
+    const plays = hist.rows.filter(r => r.kind === 'card');
+    const black = hist.rows.filter(r => r.kind === 'black');
+    const today = plays.find(r => r.date === date) || null;
+    let draw = null;
+    if (!today) {
+      const d = await drawCardSymbol(req.userId, date);
+      if (d) draw = { symbol: d.symbol, appearances: d.n };
+    }
+    res.json({ success: true, total: plays.length, today, todayBlack: black.find(r => r.date === date) || null,
+               draw, history: plays.map(p => ({ date: p.date, symbol: p.symbol, choice: p.choice, reflection: p.reflection, gift: p.gift })),
+               black });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/cards/play', authMiddleware, async (req, res) => {
+  const { date, choice } = req.body || {};
+  if (!_validDate(date) || !CARD_CHOICES.includes(choice)) return res.status(400).json({ error: 'date and choice required' });
+  try {
+    const existing = await db.query(`SELECT 1 FROM card_plays WHERE user_id=$1 AND play_date=$2 AND kind='card'`, [req.userId, date]);
+    if (existing.rows.length) return res.status(409).json({ error: 'Already played today' });
+    const d = await drawCardSymbol(req.userId, date);
+    if (!d) return res.status(400).json({ error: 'No cards yet' });
+    const facts = await cardSymbolFacts(req.userId, d.symbol);
+    const prior = await db.query(
+      `SELECT choice FROM card_plays WHERE user_id=$1 AND kind='card' AND symbol=$2`, [req.userId, d.symbol]);
+    const all = await db.query(`SELECT choice FROM card_plays WHERE user_id=$1 AND kind='card'`, [req.userId]);
+    const tally = c => all.rows.filter(r => r.choice === c).length;
+    const appearances = Math.max(facts.appearances, d.n);
+
+    const userMsg = `The dreamer drew the image "${d.symbol}" and chose to ${choice.toUpperCase()} it (approach = step toward it, watch = stay at a distance and keep seeing, leave = turn away and let it be).
+
+Facts you may use (nothing else):
+- It has appeared in ${appearances} of their entries${facts.first ? `, first ${String(facts.first).slice(0, 10)}, most recently ${String(facts.last).slice(0, 10)}` : ''}.
+- How they related to it inside those entries: actively in relationship ${facts.eng.active_relationship}x, partly worked through ${facts.eng.partially_metabolized}x, only observed ${facts.eng.observed_not_engaged}x, unrecorded ${facts.eng.unspecified}x.
+- Their earlier card choices on this same image: ${prior.rows.length ? prior.rows.map(r => r.choice).join(', ') : 'none'}.
+- Their card choices overall before today: approach ${tally('approach')}, watch ${tally('watch')}, leave ${tally('leave')}.
+
+Write JSON: {"reflection":"two sentences at most — name what the choice means set against the facts, e.g. what the number shows about how they have met this image","gift":"one sentence Mandala has been holding, something that can only be said after this choice; a gentle opening toward going deeper, not a question and not advice"}`;
+    const out = await cardHaiku(_CARD_VOICE, userMsg, 300);
+    const reflection = (out && out.reflection) || `You chose to ${choice} the ${d.symbol}. It has been in ${appearances} of your entries.`;
+    const gift = (out && out.gift) || 'What you did with it today is part of how it keeps arriving.';
+
+    await db.query(
+      `INSERT INTO card_plays (user_id, play_date, kind, symbol, choice, reflection, gift) VALUES ($1,$2,'card',$3,$4,$5,$6)`,
+      [req.userId, date, d.symbol, choice, reflection, gift]);
+
+    const cnt = await db.query(`SELECT COUNT(*)::int AS n FROM card_plays WHERE user_id=$1 AND kind='card'`, [req.userId]);
+    const total = cnt.rows[0].n;
+    let black = null;
+    if (total % 3 === 0) {
+      const plays = await db.query(
+        `SELECT symbol, choice FROM card_plays WHERE user_id=$1 AND kind='card' ORDER BY play_date ASC`, [req.userId]);
+      const list = plays.rows.map(r => `${r.symbol}: ${r.choice}`).join('; ');
+      const bm = `Here is the full history of a dreamer's card choices (image: choice): ${list}.
+Totals: approach ${plays.rows.filter(r => r.choice === 'approach').length}, watch ${plays.rows.filter(r => r.choice === 'watch').length}, leave ${plays.rows.filter(r => r.choice === 'leave').length}.
+Write JSON: {"reading":"two or three sentences naming the deeper pattern visible across these choices — what they keep doing, and what that suggests about how they meet what arrives. Only what the list actually shows; if the list is too short to show a pattern, say what is just beginning to show."}`;
+      const bo = await cardHaiku(_CARD_VOICE, bm, 350);
+      const reading = (bo && bo.reading) || 'Across these cards, one way of meeting what arrives is beginning to show itself.';
+      await db.query(
+        `INSERT INTO card_plays (user_id, play_date, kind, symbol, choice, reflection, gift) VALUES ($1,$2,'black',NULL,NULL,$3,NULL)
+         ON CONFLICT (user_id, play_date, kind) DO NOTHING`, [req.userId, date, reading]);
+      black = { reading };
+    }
+    res.json({ success: true, symbol: d.symbol, reflection, gift, total, black });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 
 // ── POST /api/symbols/phrases — living sentences for the Patterns page (Haiku) ──
 // symbols: focal symbols → one sentence each ("what is moving")
