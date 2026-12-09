@@ -113,9 +113,10 @@ async function initDB() {
       drawn_at TIMESTAMPTZ DEFAULT NOW(),
       played_at TIMESTAMPTZ,
       moon_sign TEXT,
-      retrograde_flags JSONB,
-      UNIQUE(user_id, play_date)
+      retrograde_flags JSONB
     );
+    ALTER TABLE card_sessions DROP CONSTRAINT IF EXISTS card_sessions_user_id_play_date_key;
+    CREATE INDEX IF NOT EXISTS card_sessions_user_date ON card_sessions (user_id, play_date);
     CREATE TABLE IF NOT EXISTS choice_patterns (
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
       symbol TEXT NOT NULL,
@@ -140,8 +141,7 @@ async function initDB() {
                '["Approach","Watch","Leave"]'::jsonb, '["toward","beside","away"]'::jsonb,
                initcap(choice), CASE choice WHEN 'approach' THEN 'toward' WHEN 'watch' THEN 'beside' ELSE 'away' END,
                reflection, gift, created_at
-          FROM card_plays WHERE kind='card' AND symbol IS NOT NULL
-        ON CONFLICT (user_id, play_date) DO NOTHING;
+          FROM card_plays WHERE kind='card' AND symbol IS NOT NULL;
         INSERT INTO choice_patterns (user_id, symbol, choice, count, last_chosen_at)
         SELECT user_id, card_symbol, choice_stance, COUNT(*), MAX(played_at) FROM card_sessions
          WHERE choice_stance IS NOT NULL AND card_symbol IS NOT NULL
@@ -1502,6 +1502,8 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
 // Draw (Haiku: three choices) → choose (Sonnet: reflection + gift) → pattern card every
 // third session when a genuine choice pattern has accumulated. One card per local day.
 function _validDate(d) { return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d); }
+// Testing mode: no daily limit. Set CARDS_UNLIMITED=0 in Railway to restore one card a day.
+const CARDS_UNLIMITED = process.env.CARDS_UNLIMITED !== '0';
 const _STANCES = ['toward', 'beside', 'away'];
 const _STANCE_WORDS = { toward: 'moved toward it', beside: 'stayed beside it, watching', away: 'stepped away from it' };
 const _ALCH_PLAIN = {
@@ -1570,7 +1572,11 @@ async function selectTodaysSymbol(userId, date) {
     `SELECT card_symbol, play_date FROM card_sessions WHERE user_id=$1 AND card_symbol IS NOT NULL`, [userId]);
   const everPlayed = new Set(played.rows.map(r => r.card_symbol));
   const cutoff = new Date(date + 'T00:00:00Z').getTime() - 7 * 86400000;
-  const recent = new Set(played.rows.filter(r => new Date(r.play_date).getTime() >= cutoff).map(r => r.card_symbol));
+  let recent = new Set(played.rows.filter(r => new Date(r.play_date).getTime() >= cutoff).map(r => r.card_symbol));
+  if (CARDS_UNLIMITED) {   // several cards a day: avoid repeating the last few instead
+    const last = await db.query(`SELECT card_symbol FROM card_sessions WHERE user_id=$1 AND card_symbol IS NOT NULL ORDER BY id DESC LIMIT 5`, [userId]);
+    recent = new Set(last.rows.map(r => r.card_symbol));
+  }
   let pool = rows.rows.filter(r => !recent.has(r.symbol));
   if (!pool.length) pool = rows.rows;
   const now = Date.now();
@@ -1714,11 +1720,12 @@ app.get('/api/cards/today', authMiddleware, async (req, res) => {
   const date = req.query.date;
   if (!_validDate(date)) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
   try {
-    const r = await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2`, [req.userId, date]);
+    const r = await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2 ORDER BY id DESC LIMIT 1`, [req.userId, date]);
     const row = r.rows[0] || null;
     const total = await _cardTotal(req.userId);
-    if (row && row.choice_made) return res.json({ success: true, available: false, played: { id: row.id }, session: null, total });
-    res.json({ success: true, available: true, session: row ? _cardPublic(row) : null, played: null, total });
+    if (row && row.choice_made && !CARDS_UNLIMITED) return res.json({ success: true, available: false, played: { id: row.id }, session: null, total, unlimited: false });
+    const pending = row && !row.choice_made ? row : null;
+    res.json({ success: true, available: true, session: pending ? _cardPublic(pending) : null, played: null, total, unlimited: CARDS_UNLIMITED });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1726,10 +1733,10 @@ app.post('/api/cards/draw', authMiddleware, async (req, res) => {
   const { date } = req.body || {};
   if (!_validDate(date)) return res.status(400).json({ error: 'date required' });
   try {
-    const ex = await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2`, [req.userId, date]);
+    const ex = await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2 ORDER BY id DESC LIMIT 1`, [req.userId, date]);
     if (ex.rows[0]) {
-      if (ex.rows[0].choice_made) return res.status(409).json({ error: 'Already played today' });
-      return res.json({ success: true, session: _cardPublic(ex.rows[0]) });
+      if (!ex.rows[0].choice_made) return res.json({ success: true, session: _cardPublic(ex.rows[0]) });
+      if (!CARDS_UNLIMITED) return res.status(409).json({ error: 'Already played today' });
     }
     const sel = await selectTodaysSymbol(req.userId, date);
     if (!sel) return res.status(400).json({ error: 'No cards yet' });
@@ -1744,10 +1751,10 @@ app.post('/api/cards/draw', authMiddleware, async (req, res) => {
     } catch (e) { /* sky is optional */ }
     await db.query(
       `INSERT INTO card_sessions (user_id, play_date, card_type, card_symbol, card_image_key, choices_offered, choice_stances, moon_sign, retrograde_flags)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (user_id, play_date) DO NOTHING`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [req.userId, date, sel.cardType, sel.symbol, sel.imageKey,
        JSON.stringify(choices.map(c => c.text)), JSON.stringify(choices.map(c => c.stance)), moon, JSON.stringify(retro)]);
-    const row = (await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2`, [req.userId, date])).rows[0];
+    const row = (await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND play_date=$2 ORDER BY id DESC LIMIT 1`, [req.userId, date])).rows[0];
     res.json({ success: true, session: _cardPublic(row) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
