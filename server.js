@@ -93,6 +93,8 @@ async function initDB() {
       created_at TIMESTAMPTZ DEFAULT NOW(),
       UNIQUE(user_id, entry_id, symbol)
     );
+    -- One-time cleanup: pattern-reading pseudo entries no longer indexed
+    DELETE FROM symbol_index WHERE entry_type = 'pattern_reading';
     CREATE TABLE IF NOT EXISTS feedback (
       id SERIAL PRIMARY KEY,
       email TEXT,
@@ -524,6 +526,34 @@ app.get('/api/astroread/summary', authMiddleware, async (req, res) => {
   }
 });
 
+// ── Derive symbols from a Pass 1 memoryRecord with no LLM call ────────────────
+const _VALID_ARCHETYPES = ['shadow','anima','animus','self','persona','trickster','wise_old_man','great_mother','hero','child'];
+function deriveSymbolsFromRecord(rec) {
+  if (!rec || typeof rec !== 'object' || !Array.isArray(rec.images)) return null;
+  const clean = a => [...new Set(a.map(x => String(x || '').trim().toLowerCase()).filter(x => x.length >= 2))];
+  const symbols = clean(rec.images.map(i => i && i.symbol)).slice(0, 8);
+  const figArr = Array.isArray(rec.figures) ? rec.figures : [];
+  const figures = clean(figArr.map(f => f && f.name)).slice(0, 5);
+  const arch = new Set();
+  for (const f of figArr) {
+    const c = String((f && f.archetypal_category) || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (_VALID_ARCHETYPES.includes(c)) arch.add(c);
+  }
+  if (Array.isArray(rec.shadow_content) && rec.shadow_content.length) arch.add('shadow');
+  if (rec.anima_animus_presence) arch.add('anima');
+  if (rec.self_imagery) arch.add('self');
+  const alch = rec.alchemical_territory && rec.alchemical_territory.primary;
+  if (!symbols.length && !figures.length && !arch.size) return null;
+  return {
+    archetypes: [...arch],
+    symbols,
+    figures,
+    alchemical: ['nigredo','albedo','citrinitas','rubedo'].includes(alch) ? alch : 'unknown',
+    emotionalRegister: '',
+    threshold: !!(rec.individuation_marker && rec.individuation_marker.threshold_crossed)
+  };
+}
+
 // ── Symbol extraction helper ───────────────────────────────────────────────────
 async function extractSymbols(memoryRecord, entryType, apiKey) {
   if (!memoryRecord || !apiKey) return null;
@@ -649,15 +679,20 @@ app.post('/api/symbols/populate', authMiddleware, async (req, res) => {
         const st = entry.stages || {};
         const memRec = st.memoryRecord || st.journal || st.reflection || '';
         const entryType = st.entryType || 'dream';
-        const symbols = await extractSymbols(memRec, entryType, apiKey);
+        // Free path: derive from the structured Pass 1 record. LLM only for legacy plain-text entries.
+        let symbols = deriveSymbolsFromRecord(memRec);
+        let usedLLM = false;
+        if (!symbols && typeof memRec === 'string' && memRec.length >= 30) {
+          symbols = await extractSymbols(memRec, entryType, apiKey);
+          usedLLM = true;
+        }
         if (symbols) {
           await db.query('UPDATE dreams SET symbols=$1 WHERE id=$2 AND user_id=$3',
             [JSON.stringify(symbols), entry.id, req.userId]);
           await indexEntrySymbols(req.userId, entry, symbols);
           processed++;
         }
-        // Rate limit: 2 per second (haiku is fast)
-        await new Promise(r => setTimeout(r, 500));
+        if (usedLLM) await new Promise(r => setTimeout(r, 500));
       } catch(e) { failed++; }
     }
     res.json({ success: true, processed, failed, total: rows.rows.length });
@@ -1670,6 +1705,10 @@ setInterval(async () => {
 // Index symbols_discussed from a pattern reading record into symbol_index
 // Uses a stable pseudo entry_id so re-saves don't duplicate
 async function indexPatternReadingSymbols(userId, sessionId, record, sessionCreatedAt) {
+  // Disabled: pattern-reading symbols/themes were inflating symbol_index counts as pseudo entries.
+  // Session records already feed the brief directly (arrested moments, open threads).
+  return;
+  // eslint-disable-next-line no-unreachable
   if (!record || !record.symbols_discussed || !record.symbols_discussed.length) return;
   const pseudoEntryId = `pr_${sessionId}`;
   const alchemical = record.alchemical_stage_observed || null;
