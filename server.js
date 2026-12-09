@@ -1406,48 +1406,62 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
   }
 });
 
-// ── POST /api/symbols/phrases — one living sentence per focal symbol (Haiku) ────
-// Client sends the focal symbols it already has from the brief. Cached 60 min per user+set.
+// ── POST /api/symbols/phrases — living sentences for the Patterns page (Haiku) ──
+// symbols: focal symbols → one sentence each ("what is moving")
+// unmet:   images left unreturned → one sentence each, specific to the image
+// Cached 60 min per user + input set.
 const _phraseCache = new Map();
 app.post('/api/symbols/phrases', authMiddleware, async (req, res) => {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   const syms = Array.isArray(req.body.symbols) ? req.body.symbols.slice(0, 5) : [];
-  if (!syms.length) return res.json({ success: true, phrases: [] });
-  const key = req.userId + '|' + syms.map(s => `${s.symbol}:${s.appearances}`).join(',');
+  const unmet = Array.isArray(req.body.unmet) ? req.body.unmet.slice(0, 2).filter(u => u && u.image) : [];
+  if (!syms.length && !unmet.length) return res.json({ success: true, phrases: [], unmet: [] });
+  const key = req.userId + '|' + syms.map(s => `${s.symbol}:${s.appearances}`).join(',') +
+              '|' + unmet.map(u => u.image).join(',');
   const hit = _phraseCache.get(key);
-  if (hit && Date.now() - hit.at < 60 * 60 * 1000) return res.json({ success: true, phrases: hit.phrases });
-  const fallback = syms.map(s => ({ symbol: s.symbol, phrase: 'Has been returning across time.' }));
-  if (!apiKey) return res.json({ success: true, phrases: fallback });
+  if (hit && Date.now() - hit.at < 60 * 60 * 1000) return res.json({ success: true, phrases: hit.phrases, unmet: hit.unmet });
+  const fallback = {
+    phrases: syms.map(s => ({ symbol: s.symbol, phrase: 'Has been returning across time.' })),
+    unmet: [],  // client supplies varied fallbacks
+  };
+  if (!apiKey) return res.json({ success: true, ...fallback });
   try {
     const list = syms.map(s =>
       `- ${s.symbol}: ${s.appearances} appearance${s.appearances === 1 ? '' : 's'}, last seen ${String(s.last_seen || '').slice(0, 10)}`
+    ).join('\n');
+    const unmetList = unmet.map(u =>
+      `- ${u.image} (${u.kind === 'once' ? 'appeared once and was never returned to' : 'a moment in conversation where this was touched and then left'})`
     ).join('\n');
     const r = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
       body: JSON.stringify({
         model: 'claude-haiku-4-5',
-        max_tokens: 400,
+        max_tokens: 600,
         messages: [{ role: 'user', content:
-`For each symbol below, write ONE sentence of 12 words or fewer saying what it has been doing in this person's inner life — the motion, the pressure, the return. Warm, specific, plain words, as if written by someone who has been watching. Use only what the data supports (count and recency). Never use the words: archetype, shadow, anima, animus, psyche, individuation, nigredo, albedo, citrinitas, rubedo, numinous.
+`You are writing short lines for a private dream-journal page. Plain words, warm, specific, never clinical. Never use: archetype, shadow, anima, animus, psyche, individuation, nigredo, albedo, citrinitas, rubedo, numinous.
 
-Symbols:
-${list}
+PART 1 — for each symbol, ONE sentence of 12 words or fewer saying what it has been doing in this person's inner life (the motion, the pressure, the return). Use only what the data supports.
+${list || '(none)'}
 
-Return ONLY a JSON array: [{"symbol":"...","phrase":"..."}]` }]
+PART 2 — for each unreturned image, ONE sentence of 14 words or fewer, specific to THAT image, that quietly notes it has not been revisited. No blame, no instruction, no question. Each sentence must differ in shape from the others — do not reuse an opening phrase.
+${unmetList || '(none)'}
+
+Return ONLY JSON: {"phrases":[{"symbol":"...","phrase":"..."}],"unmet":[{"image":"...","sentence":"..."}]}` }]
       })
     });
     const data = await r.json();
     const raw = data.content?.[0]?.text || '';
-    const m = raw.match(/\[[\s\S]*\]/);
-    let phrases = m ? JSON.parse(m[0]) : null;
-    if (!Array.isArray(phrases) || !phrases.length) phrases = fallback;
-    phrases = phrases.filter(p => p && p.symbol && p.phrase).slice(0, 5);
-    _phraseCache.set(key, { phrases, at: Date.now() });
-    res.json({ success: true, phrases });
+    const m = raw.match(/\{[\s\S]*\}/);
+    const parsed = m ? JSON.parse(m[0]) : {};
+    let phrases = Array.isArray(parsed.phrases) ? parsed.phrases.filter(p => p && p.symbol && p.phrase).slice(0, 5) : [];
+    if (syms.length && !phrases.length) phrases = fallback.phrases;
+    const unmetOut = Array.isArray(parsed.unmet) ? parsed.unmet.filter(u => u && u.image && u.sentence).slice(0, 2) : [];
+    _phraseCache.set(key, { phrases, unmet: unmetOut, at: Date.now() });
+    res.json({ success: true, phrases, unmet: unmetOut });
   } catch (e) {
     console.warn('[phrases] failed:', e.message);
-    res.json({ success: true, phrases: fallback });
+    res.json({ success: true, ...fallback });
   }
 });
 
