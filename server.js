@@ -1038,6 +1038,8 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
         openQuestions: latestRec.open_questions || [],
         alchemicalStage: latestRec.alchemical_stage_observed || null,
         archetypalMovement: latestRec.archetypal_movement || null,
+        arrestedMoment: latestRec.arrested_moment || null,
+        symbolsDiscussed: latestRec.symbols_discussed || [],
       };
 
       // Cross-session thread aggregation with recency weighting
@@ -1265,9 +1267,113 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
     }
     familyArcs.sort((a, b) => Math.abs(b.rankDelta) - Math.abs(a.rankDelta));
 
+    // ── Patterns page packet: ALL-TIME, recency-weighted (chips stay windowed) ──
+    // focal_packet / constellation / once-only draw from the whole symbol_index so
+    // old persistent symbols never vanish; recency only changes their weight.
+    const allTimeRows = await db.query(`
+      SELECT symbol,
+             MODE() WITHIN GROUP (ORDER BY symbol_type) AS symbol_type,
+             MODE() WITHIN GROUP (ORDER BY archetype)   AS archetype,
+             COUNT(DISTINCT entry_id) AS count,
+             MIN(created_at) AS first_seen,
+             MAX(created_at) AS last_seen,
+             MODE() WITHIN GROUP (ORDER BY alchemical) AS alchemical,
+             ARRAY_REMOVE(ARRAY_AGG(DISTINCT alchemical), NULL) AS stages
+      FROM symbol_index
+      WHERE user_id=$1
+      GROUP BY symbol
+    `, [req.userId]);
+
+    const STAGE_ORDER = ['nigredo', 'albedo', 'citrinitas', 'rubedo'];
+    const currentStage = mode(recent);
+    const curIdx = STAGE_ORDER.indexOf(currentStage);
+    const recencyWeightFor = (d) => {
+      const days_ = (Date.now() - new Date(d).getTime()) / 86400000;
+      return days_ < 30 ? 1.0 : days_ < 90 ? 0.7 : days_ < 180 ? 0.4 : 0.2;
+    };
+    const alchWeightFor = (stage) => {
+      const i = STAGE_ORDER.indexOf(stage);
+      if (i < 0 || curIdx < 0) return 1.0;
+      const dist = Math.abs(i - curIdx);
+      return dist === 0 ? 1.3 : dist === 1 ? 1.0 : 0.7;
+    };
+    const ARCHETYPE_DEPTH = {
+      self: 0.95, wise_old_man: 0.85, great_mother: 0.8, shadow: 0.75,
+      anima: 0.7, animus: 0.7, hero: 0.6, trickster: 0.6, child: 0.6,
+      persona: 0.4, other: 0.5,
+    };
+    const scored = allTimeRows.rows.map(r => {
+      const count = parseInt(r.count);
+      const rw = recencyWeightFor(r.last_seen);
+      const depthBase = r.symbol_type === 'archetype'
+        ? (ARCHETYPE_DEPTH[r.symbol] ?? 0.5)
+        : r.symbol_type === 'figure' ? 0.5 : 0.25;
+      return {
+        symbol: r.symbol,
+        type: r.symbol_type,
+        count,
+        first_seen: r.first_seen,
+        last_seen: r.last_seen,
+        alchemical: r.alchemical || null,
+        stages: r.stages || [],
+        recency_weight: rw,
+        score: count * rw * alchWeightFor(r.alchemical),
+        depth_score: Math.min(1, depthBase + Math.min(0.2, count * 0.03)),
+      };
+    });
+
+    // Concrete symbols and figures only — archetype labels ("shadow") stay in the constellation
+    const focalPacket = scored
+      .filter(s => s.type !== 'archetype' && s.count >= 1)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 5)
+      .map(s => ({
+        symbol: s.symbol, score: Math.round(s.score * 100) / 100,
+        last_seen: s.last_seen, alchemical_stage: s.alchemical,
+        appearances: s.count, type: s.type,
+      }));
+
+    const constellationData = scored
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 60)
+      .map(s => ({
+        symbol: s.symbol, type: s.type, depth_score: s.depth_score,
+        recency_weight: s.recency_weight, frequency: s.count,
+        alchemical_stages: s.stages,
+      }));
+
+    // Appeared once, long ago, never returned to
+    const onceOnlySymbols = scored
+      .filter(s => s.count === 1 && s.type !== 'archetype' &&
+                   (Date.now() - new Date(s.last_seen).getTime()) > 90 * 86400000)
+      .sort((a, b) => new Date(b.last_seen) - new Date(a.last_seen))
+      .slice(0, 5)
+      .map(s => ({ symbol: s.symbol, appeared: s.last_seen, alchemical_stage: s.alchemical }));
+
+    // Arrested moments live in the session records, outside the compression window
+    const arrestedMoments = allSessionsRow.rows
+      .filter(r => r.record && typeof r.record.arrested_moment === 'string' && r.record.arrested_moment.trim())
+      .slice(0, 5)
+      .map(r => ({ image: r.record.arrested_moment.trim(), created_at: r.updated_at }));
+
+    const countsRow = await db.query(`
+      SELECT
+        COUNT(*) FILTER (WHERE stages->'memoryRecord' IS NOT NULL) AS read,
+        COUNT(*) FILTER (WHERE stages->'memoryRecord' IS NULL
+                         AND COALESCE(TRIM(stages->>'journal'), '') = '') AS image_only
+      FROM dreams WHERE user_id=$1
+    `, [req.userId]);
+
     res.json({
       success: true,
       period: `${days} days`,
+      focalPacket,
+      constellationData,
+      onceOnlySymbols,
+      arrestedMoments,
+      dominantSymbol: focalPacket[0]?.symbol || null,
+      entriesRead: parseInt(countsRow.rows[0]?.read || 0),
+      imageOnlyEntries: parseInt(countsRow.rows[0]?.image_only || 0),
       recurringSymbols,
       alchemicalArc: {
         earliest: mode(earliest),
@@ -1297,6 +1403,51 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
   } catch(e) {
     console.error('Longitudinal brief error:', e);
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ── POST /api/symbols/phrases — one living sentence per focal symbol (Haiku) ────
+// Client sends the focal symbols it already has from the brief. Cached 60 min per user+set.
+const _phraseCache = new Map();
+app.post('/api/symbols/phrases', authMiddleware, async (req, res) => {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  const syms = Array.isArray(req.body.symbols) ? req.body.symbols.slice(0, 5) : [];
+  if (!syms.length) return res.json({ success: true, phrases: [] });
+  const key = req.userId + '|' + syms.map(s => `${s.symbol}:${s.appearances}`).join(',');
+  const hit = _phraseCache.get(key);
+  if (hit && Date.now() - hit.at < 60 * 60 * 1000) return res.json({ success: true, phrases: hit.phrases });
+  const fallback = syms.map(s => ({ symbol: s.symbol, phrase: 'Has been returning across time.' }));
+  if (!apiKey) return res.json({ success: true, phrases: fallback });
+  try {
+    const list = syms.map(s =>
+      `- ${s.symbol}: ${s.appearances} appearance${s.appearances === 1 ? '' : 's'}, last seen ${String(s.last_seen || '').slice(0, 10)}`
+    ).join('\n');
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({
+        model: 'claude-haiku-4-5',
+        max_tokens: 400,
+        messages: [{ role: 'user', content:
+`For each symbol below, write ONE sentence of 12 words or fewer saying what it has been doing in this person's inner life — the motion, the pressure, the return. Warm, specific, plain words, as if written by someone who has been watching. Use only what the data supports (count and recency). Never use the words: archetype, shadow, anima, animus, psyche, individuation, nigredo, albedo, citrinitas, rubedo, numinous.
+
+Symbols:
+${list}
+
+Return ONLY a JSON array: [{"symbol":"...","phrase":"..."}]` }]
+      })
+    });
+    const data = await r.json();
+    const raw = data.content?.[0]?.text || '';
+    const m = raw.match(/\[[\s\S]*\]/);
+    let phrases = m ? JSON.parse(m[0]) : null;
+    if (!Array.isArray(phrases) || !phrases.length) phrases = fallback;
+    phrases = phrases.filter(p => p && p.symbol && p.phrase).slice(0, 5);
+    _phraseCache.set(key, { phrases, at: Date.now() });
+    res.json({ success: true, phrases });
+  } catch (e) {
+    console.warn('[phrases] failed:', e.message);
+    res.json({ success: true, phrases: fallback });
   }
 });
 
