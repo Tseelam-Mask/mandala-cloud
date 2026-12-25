@@ -102,44 +102,65 @@ async function initDB() {
         ALTER TABLE card_sessions RENAME TO card_sessions_legacy;
       END IF;
     END $$;
-    CREATE TABLE IF NOT EXISTS cards (
-      card_id TEXT PRIMARY KEY,
-      archetype TEXT NOT NULL,
-      title TEXT NOT NULL,
-      lore TEXT NOT NULL,
-      territory TEXT NOT NULL,
-      unlock_threshold INTEGER NOT NULL,
-      fragment_lore JSONB DEFAULT '{}'
-    );
-    CREATE TABLE IF NOT EXISTS user_cards (
+    -- Cards v3: the earlier 22-card tables stay untouched; the v2 session table is kept as card_sessions_v2
+    DO $$ BEGIN
+      IF to_regclass('card_sessions') IS NOT NULL AND EXISTS (
+           SELECT 1 FROM information_schema.columns WHERE table_name='card_sessions' AND column_name='fragment_chosen') THEN
+        ALTER TABLE card_sessions RENAME TO card_sessions_v2;
+      END IF;
+    END $$;
+    CREATE TABLE IF NOT EXISTS collection_cards (
+      id SERIAL PRIMARY KEY,
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-      card_id TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'locked',
-      fragments_collected INTEGER NOT NULL DEFAULT 0,
-      unlocked_at TIMESTAMPTZ,
-      unlock_context JSONB,
-      last_session_at TIMESTAMPTZ,
-      arrival_pending BOOLEAN NOT NULL DEFAULT FALSE,
-      arrival_kind TEXT,
-      changed_at TIMESTAMPTZ,
-      PRIMARY KEY (user_id, card_id)
+      pattern_symbol TEXT NOT NULL,
+      pattern_key TEXT NOT NULL,
+      pattern_personal TEXT NOT NULL,
+      tradition TEXT NOT NULL,
+      figure TEXT NOT NULL,
+      historical_moment TEXT NOT NULL,
+      mirror TEXT NOT NULL,
+      story TEXT NOT NULL,
+      image_svg TEXT,
+      image_pending BOOLEAN DEFAULT FALSE,
+      image_failed BOOLEAN DEFAULT FALSE,
+      style TEXT NOT NULL,
+      atmosphere TEXT NOT NULL,
+      territory TEXT NOT NULL,
+      territory_color TEXT NOT NULL,
+      entry_id TEXT,
+      entry_essence TEXT NOT NULL,
+      arrival_line TEXT NOT NULL,
+      earned_at TIMESTAMPTZ DEFAULT NOW(),
+      session_id INTEGER,
+      card_name TEXT NOT NULL,
+      card_date TEXT NOT NULL,
+      view_count INTEGER DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS card_sessions (
       id SERIAL PRIMARY KEY,
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-      card_id TEXT NOT NULL,
-      fragment_chosen INTEGER,
-      fragment_content JSONB,
-      session_date TIMESTAMPTZ DEFAULT NOW(),
-      alchemical_territory_at_session TEXT,
-      symbol_count_at_session INTEGER,
-      open_question TEXT,
-      question_answered BOOLEAN DEFAULT FALSE,
-      question_answered_at TIMESTAMPTZ,
-      answer_entry_id TEXT,
-      continuation BOOLEAN DEFAULT FALSE
+      card_id INTEGER,
+      pattern_symbol TEXT NOT NULL,
+      pattern_count INTEGER NOT NULL,
+      entry_word_one TEXT NOT NULL,
+      entry_word_two TEXT NOT NULL,
+      entry_word_three TEXT NOT NULL,
+      selected_entry_id TEXT,
+      selected_word TEXT NOT NULL,
+      entry_essence TEXT NOT NULL,
+      unfinished_line TEXT NOT NULL,
+      question TEXT NOT NULL,
+      exchange JSONB NOT NULL DEFAULT '[]',
+      recognition_turn INTEGER NOT NULL DEFAULT 0,
+      recognition_signal TEXT NOT NULL DEFAULT '',
+      started_at TIMESTAMPTZ DEFAULT NOW(),
+      card_arrived_at TIMESTAMPTZ,
+      completed BOOLEAN DEFAULT FALSE,
+      abandoned BOOLEAN DEFAULT FALSE,
+      open_payload JSONB
     );
-    CREATE INDEX IF NOT EXISTS card_sessions_user_card ON card_sessions (user_id, card_id, session_date);
+    CREATE INDEX IF NOT EXISTS collection_cards_user_territory ON collection_cards (user_id, territory, earned_at DESC);
+    CREATE INDEX IF NOT EXISTS card_sessions_user ON card_sessions (user_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS feedback (
       id SERIAL PRIMARY KEY,
       email TEXT,
@@ -703,7 +724,6 @@ app.post('/api/symbols/extract', authMiddleware, async (req, res) => {
         [JSON.stringify(symbols), entryId, req.userId]);
       await indexEntrySymbols(req.userId, entry, symbols);
     }
-    checkCardUnlocks(req.userId).catch(e => console.error('card unlock check', e.message));
     res.json({ success: true, symbols });
   } catch(e) {
     res.status(500).json({ error: e.message });
@@ -741,7 +761,6 @@ app.post('/api/symbols/populate', authMiddleware, async (req, res) => {
         if (usedLLM) await new Promise(r => setTimeout(r, 500));
       } catch(e) { failed++; }
     }
-    checkCardUnlocks(req.userId).catch(e => console.error('card unlock check', e.message));
     res.json({ success: true, processed, failed, total: rows.rows.length });
   } catch(e) {
     res.status(500).json({ error: e.message });
@@ -1447,11 +1466,6 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
     `, [req.userId]);
 
     const cardsBlock = await cardsBriefBlock(req.userId);
-    try {
-      (cardsBlock.cards.open_questions || []).forEach(q => {
-        openThreads.openQuestions = (openThreads.openQuestions || []).concat([{ text: q.question, weight: q.answered ? 0.25 : 0.75, sessionCount: 1, mostRecent: q.session_date, persistent: false, source: 'card' }]);
-      });
-    } catch (e) {}
     res.json({
       success: true,
       period: `${days} days`,
@@ -1495,42 +1509,37 @@ app.get('/api/longitudinal/brief', authMiddleware, async (req, res) => {
   }
 });
 
-// ── Cards (22 archetypal cards) ───────────────────────────────────────────────
-// Cards unlock from symbol_index counts; sessions open fragments; the closing question
-// of each session enters the longitudinal brief as an open thread.
-const { CARDS } = require('./cards-data');
-const _CARD_RX = {};
-CARDS.forEach(c => { _CARD_RX[c.card_id] = new RegExp('\\b(?:' + c.match + ')', 'i'); });
-const _CARD_BY_ID = Object.fromEntries(CARDS.map(c => [c.card_id, c]));
-// Testing mode: sessions are not limited per day. CARDS_UNLIMITED=0 restores "one session a day" for the quiet dot.
-const CARDS_UNLIMITED = process.env.CARDS_UNLIMITED !== '0';
+// ── Cards: a record of recognition ─────────────────────────────────────────────
+// One pattern opens a session. Three entries surface as single words, one is chosen, a question follows,
+// and when the person recognises themselves in the exchange a card is generated and kept.
 const _TERR_OF = { nigredo: 'dissolution', albedo: 'first_light', citrinitas: 'return', rubedo: 'wholeness' };
+const _TERR_COLOR = { dissolution: '#3a56c8', first_light: '#cfd5de', return: '#4f9a6a', wholeness: '#f0cf62' };
 const _TERR_ORDER = ['dissolution', 'first_light', 'return', 'wholeness'];
-const _TERR_PLAIN = {
-  dissolution: 'a breaking-down, dissolving stretch',
-  first_light: 'a first-light stretch, things beginning to clear',
-  return: 'a returning stretch, things coming back into the hand',
-  wholeness: 'a whole stretch, things resting together'
+const _TRADITIONS = ['Indian epic', 'Indian classical', 'Chinese', 'Greek', 'Celtic', 'Norse', 'Egyptian', 'Sufi', 'Alchemical', 'Medieval European', 'Renaissance', 'Mesoamerican', 'Buddhist', 'Shinto'];
+const _TRAD_STYLE = {
+  'Indian epic': 'Mughal miniature. Flat perspective. Jewel pigments. Fine botanical border. Gold quality to the light. No photography. No modernity. No text within the image.',
+  'Greek': 'Greek red-figure vase painting. Terracotta ground. Single frieze composition. Mythological gesture language. Black detail line. No shading. No depth perspective.',
+  'Indian classical': 'South Indian temple carving. Stone texture. Hierarchical scale. Mudra hand positions. Celestial proportion. Single figure with iconographic attributes.',
+  'Medieval European': 'Northern Renaissance illuminated manuscript. Vellum ground. Ultramarine and vermillion. Gold leaf border. Gothic architectural framing. Single symbolic scene.',
+  'Renaissance': 'Northern Renaissance illuminated manuscript. Vellum ground. Ultramarine and vermillion. Gold leaf border. Single symbolic scene.',
+  'Alchemical': 'Sixteenth century alchemical woodcut. High contrast black and white with a single color accent in the territory tone. Strong line. Symbolic rather than representational.',
+  'Chinese': 'Song dynasty ink wash painting. Silk ground. Sparse brush line. Mist and negative space. A single red seal accent.',
+  'Celtic': 'Insular illuminated manuscript. Interlace knotwork. Vellum ground. Earth pigments. A single figure within a knotwork frame.',
+  'Norse': 'Carved wood and rune-stone relief. Dark ground. Flowing serpentine line. A single figure.',
+  'Egyptian': 'Egyptian tomb painting. Profile figures. Flat color on a pale ground. Strong outline. No hieroglyph text.',
+  'Sufi': 'Persian miniature. Flat perspective. Lapis and gold. Arabesque border. A single figure.',
+  'Mesoamerican': 'Mixtec codex style. Bold black outline. Flat red, ochre and turquoise. A single figure in profile.',
+  'Buddhist': 'Thangka painting. Flat jewel pigments. Gold line. A single central figure with halo.',
+  'Shinto': 'Woodblock print. Flat color. Strong contour. A single scene.'
 };
-const CARDS_AUTO_UNLOCK = false;
-const _STATUS_RANK = { locked: 0, fragmentary: 1, unlocked: 2 };
-function _terrOf(a) { const s = String(a || '').toLowerCase(); for (const k of Object.keys(_TERR_OF)) if (s.includes(k)) return _TERR_OF[k]; return null; }
+const _ATMOS = { dissolution: 'dawn', first_light: 'obscured', return: 'clearing', wholeness: 'full' };
+const _TERR_NAME = { dissolution: 'Dissolution', first_light: 'First light', return: 'Return', wholeness: 'Wholeness' };
 
-async function seedCards() {
-  for (const c of CARDS) {
-    await db.query(
-      `INSERT INTO cards (card_id, archetype, title, lore, territory, unlock_threshold)
-       VALUES ($1,$2,$3,$4,$5,$6)
-       ON CONFLICT (card_id) DO UPDATE SET archetype=$2, title=$3, lore=$4, territory=$5, unlock_threshold=$6`,
-      [c.card_id, c.archetype, c.title, c.lore, c.territory, c.unlock_threshold]);
-  }
-}
-
-async function cardLLM(model, system, user, maxTokens, temperature) {
+async function _llm(model, system, messages, maxTokens, temperature) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) return null;
   try {
-    const body = { model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] };
+    const body = { model, max_tokens: maxTokens, system, messages: typeof messages === 'string' ? [{ role: 'user', content: messages }] : messages };
     if (typeof temperature === 'number') body.temperature = temperature;
     const r = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -1539,32 +1548,13 @@ async function cardLLM(model, system, user, maxTokens, temperature) {
     });
     const d = await r.json();
     return (d.content && d.content[0] && d.content[0].text) || null;
-  } catch (e) { console.error('cardLLM error:', e.message); return null; }
+  } catch (e) { console.error('cards llm', e.message); return null; }
 }
-
-// Every entry in which each card's archetype appears (from symbol_index only; no new extraction)
-async function cardIndex(userId) {
-  const r = await db.query(
-    `SELECT entry_id, symbol, alchemical, created_at FROM symbol_index WHERE user_id=$1 ORDER BY created_at ASC`, [userId]);
-  const byCard = {};
-  CARDS.forEach(c => { byCard[c.card_id] = new Map(); });
-  for (const row of r.rows) {
-    for (const c of CARDS) {
-      if (_CARD_RX[c.card_id].test(row.symbol)) {
-        const m = byCard[c.card_id];
-        if (!m.has(row.entry_id)) m.set(row.entry_id, { entryId: row.entry_id, date: row.created_at, territory: _terrOf(row.alchemical) });
-      }
-    }
-  }
-  const out = {};
-  CARDS.forEach(c => { out[c.card_id] = Array.from(byCard[c.card_id].values()); });
-  return out;
-}
-
-async function ensureUserCards(userId) {
-  await db.query(
-    `INSERT INTO user_cards (user_id, card_id) SELECT $1, card_id FROM cards ON CONFLICT DO NOTHING`, [userId]);
-}
+function _json(s) { try { const m = String(s || '').match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : null; } catch (e) { return null; } }
+function _terrOf(a) { const s = String(a || '').toLowerCase(); for (const k of Object.keys(_TERR_OF)) if (s.includes(k)) return _TERR_OF[k]; return null; }
+function _normSym(s) { return String(s || '').toLowerCase().trim().replace(/^(a|an|the|my|your|his|her|their|our)\s+/, '').replace(/\s+/g, ' '); }
+function _titleCase(s) { return String(s || '').replace(/(^|\s)(\S)/g, (_, a, b) => a + b.toUpperCase()); }
+function _monthYear(d) { return new Date(d || Date.now()).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }); }
 
 async function _dominantTerritory(userId) {
   const r = await db.query(
@@ -1573,191 +1563,122 @@ async function _dominantTerritory(userId) {
   const counts = {};
   r.rows.forEach(x => { const t = _TERR_OF[x.p]; if (t) counts[t] = (counts[t] || 0) + 1; });
   const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
-  return top ? top[0] : null;
+  return top ? top[0] : 'first_light';
 }
 
-// Runs after each processed entry. Returns cards that changed (new fragment / unlocked).
-async function checkCardUnlocks(userId) {
-  await ensureUserCards(userId);
-  const idx = await cardIndex(userId);
-  const ur = await db.query(`SELECT * FROM user_cards WHERE user_id=$1`, [userId]);
-  const cur = Object.fromEntries(ur.rows.map(r => [r.card_id, r]));
-  const changes = [];
-  const domTerr = await _dominantTerritory(userId);
-  for (const c of CARDS) {
-    if (!CARDS_AUTO_UNLOCK) break;   // cards are earned in conversation now
-    const entries = idx[c.card_id], n = entries.length, row = cur[c.card_id];
-    const want = n >= c.unlock_threshold + 5 ? 'unlocked' : n >= c.unlock_threshold ? 'fragmentary' : 'locked';
-    const status = _STATUS_RANK[want] > _STATUS_RANK[row.status] ? want : row.status;
-    let frags = row.fragments_collected;
-    if (status === 'fragmentary') frags = Math.min(3, Math.max(frags, n - c.unlock_threshold + 1));
-    if (status === 'unlocked') frags = 3;
-    if (status === row.status && frags === row.fragments_collected) continue;
-    const last = entries[entries.length - 1];
-    const upd = status === 'unlocked' && row.status !== 'unlocked';
-    const ctx = upd ? {
-      symbol_count: n, archetype: c.archetype,
-      entries: entries.slice(-6).map(e => e.entryId),
-      territory: (last && last.territory) || domTerr || c.territory
-    } : null;
-    await db.query(
-      `UPDATE user_cards SET status=$3, fragments_collected=$4,
-              unlocked_at = CASE WHEN $5 THEN NOW() ELSE unlocked_at END,
-              unlock_context = CASE WHEN $5 THEN $6::jsonb ELSE unlock_context END,
-              arrival_pending=TRUE, arrival_kind=$7, changed_at=NOW()
-        WHERE user_id=$1 AND card_id=$2`,
-      [userId, c.card_id, status, frags, upd, ctx ? JSON.stringify(ctx) : null,
-       status === 'unlocked' ? 'unlocked' : 'fragment']);
-    changes.push({ card_id: c.card_id, status, fragments_collected: frags, kind: status === 'unlocked' ? 'unlocked' : 'fragment' });
+// All patterns in the record: normalised symbol → entries
+async function _patternMap(userId) {
+  const r = await db.query(`SELECT entry_id, symbol, alchemical, created_at FROM symbol_index WHERE user_id=$1`, [userId]);
+  const m = new Map();
+  for (const row of r.rows) {
+    const k = _normSym(row.symbol);
+    if (!k || k.length < 3) continue;
+    if (!m.has(k)) m.set(k, { key: k, entries: new Map() });
+    const e = m.get(k).entries;
+    if (!e.has(row.entry_id)) e.set(row.entry_id, { entryId: row.entry_id, date: row.created_at, territory: _terrOf(row.alchemical), n: 0 });
+    e.get(row.entry_id).n++;
   }
-  // A question is answered when the archetype it came from turns up in a later entry (soft match)
-  const open = await db.query(
-    `SELECT id, card_id, session_date FROM card_sessions WHERE user_id=$1 AND question_answered=FALSE AND open_question IS NOT NULL`, [userId]);
-  for (const s of open.rows) {
-    const later = (idx[s.card_id] || []).find(e => new Date(e.date) > new Date(s.session_date));
-    if (later) {
-      await db.query(`UPDATE card_sessions SET question_answered=TRUE, question_answered_at=NOW(), answer_entry_id=$2 WHERE id=$1`, [s.id, later.entryId]);
-    }
+  return m;
+}
+async function _persistentSymbols(userId) {
+  const r = await db.query(`SELECT record FROM map_reading_sessions WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 20`, [userId]).catch(() => ({ rows: [] }));
+  const c = {};
+  r.rows.forEach(x => {
+    const seen = new Set((x.record && x.record.symbols_discussed || []).map(s => _normSym(typeof s === 'string' ? s : (s && (s.symbol || s.name)) || '')));
+    seen.forEach(k => { if (k) c[k] = (c[k] || 0) + 1; });
+  });
+  return new Set(Object.keys(c).filter(k => c[k] >= 2));
+}
+// Opening logic: persistent thread → recent surface → longest waiting
+async function _selectPattern(userId) {
+  const pm = await _patternMap(userId);
+  const cards = (await db.query(`SELECT pattern_key, MAX(earned_at) AS last FROM collection_cards WHERE user_id=$1 GROUP BY pattern_key`, [userId])).rows;
+  const lastCard = Object.fromEntries(cards.map(c => [c.pattern_key, new Date(c.last).getTime()]));
+  const cool = (await db.query(`SELECT pattern_symbol FROM card_sessions WHERE user_id=$1 AND card_id IS NULL AND (completed=TRUE OR abandoned=TRUE) AND started_at > NOW() - INTERVAL '7 days'`, [userId])).rows.map(r => _normSym(r.pattern_symbol));
+  const rested = new Set(cool);
+  const day = 86400000, now = Date.now();
+  const all = Array.from(pm.values()).map(p => ({ key: p.key, count: p.entries.size, entries: Array.from(p.entries.values()) })).filter(p => p.count >= 2 && !rested.has(p.key));
+  const free = (p, days) => !lastCard[p.key] || now - lastCard[p.key] > days * day;
+  const persistent = await _persistentSymbols(userId);
+  let pick = all.filter(p => persistent.has(p.key) && !lastCard[p.key]).sort((a, b) => b.count - a.count)[0];
+  if (!pick) {
+    const recent = all.filter(p => free(p, 30)).map(p => ({ ...p, rc: p.entries.filter(e => now - new Date(e.date) < 14 * day).length })).filter(p => p.rc > 0).sort((a, b) => b.rc - a.rc || b.count - a.count);
+    pick = recent[0];
   }
-  return changes;
+  if (!pick) pick = all.filter(p => !lastCard[p.key] || now - lastCard[p.key] > 90 * day).sort((a, b) => b.count - a.count)[0];
+  return pick || null;
 }
 
-function _firstSentence(t) { const m = String(t || '').match(/^.*?[.!?](\s|$)/); return m ? m[0].trim() : String(t || ''); }
-
-async function _cardDoors(userId, cardId) {
-  const r = await db.query(
-    `SELECT fragment_chosen, COUNT(*)::int AS n FROM card_sessions WHERE user_id=$1 AND card_id=$2 GROUP BY fragment_chosen`, [userId, cardId]);
-  const uses = { 1: 0, 2: 0, 3: 0 };
-  r.rows.forEach(x => { if (uses[x.fragment_chosen] !== undefined) uses[x.fragment_chosen] = x.n; });
-  return uses;
+const _ENG = { high: 3, strong: 3, medium: 2, moderate: 2, low: 1 };
+async function _entryFacts(userId, entryId, key) {
+  const r = await db.query(`SELECT title, stages FROM dreams WHERE id=$1 AND user_id=$2`, [entryId, userId]);
+  const row = r.rows[0]; if (!row) return null;
+  const st = row.stages || {}; const m = st.memoryRecord || {};
+  const imgs = Array.isArray(m.images) ? m.images : [];
+  const mine = imgs.filter(i => i && _normSym(i.symbol).includes(key));
+  const eng = Math.max(0, ...mine.map(i => _ENG[String(i.engagement_level || '').toLowerCase()] || 0));
+  let text = String(st.journal || '').trim();
+  if (!text) text = imgs.map(i => i && i.symbol).filter(Boolean).join('; ');
+  return { title: row.title, text: text.slice(0, 1600), eng };
+}
+const _openCache = new Map();
+async function _openPayload(userId, pat) {
+  const ck = userId + ':' + pat.key;
+  const hit = _openCache.get(ck); if (hit && Date.now() - hit.t < 15 * 60000) return hit.v;
+  const used = new Set((await db.query(`SELECT selected_entry_id FROM card_sessions WHERE user_id=$1 AND selected_entry_id IS NOT NULL`, [userId])).rows.map(r => r.selected_entry_id));
+  const ents = pat.entries.slice();
+  const facts = {};
+  for (const e of ents) facts[e.entryId] = await _entryFacts(userId, e.entryId, pat.key);
+  const live = ents.filter(e => facts[e.entryId] && facts[e.entryId].text);
+  if (!live.length) return null;
+  const chosen = [];
+  const take = (arr) => { const x = arr.find(e => !chosen.includes(e)) || arr[0]; chosen.push(x); };
+  take(live.filter(e => !used.has(e.entryId)).sort((a, b) => b.n - a.n).concat(live.slice().sort((a, b) => b.n - a.n)));
+  take(live.slice().sort((a, b) => new Date(b.date) - new Date(a.date)));
+  take(live.slice().sort((a, b) => facts[b.entryId].eng - facts[a.entryId].eng));
+  const list = chosen.map((e, i) => `ENTRY ${i + 1} (id ${e.entryId}, ${String(e.date).slice(0, 10)})\n${facts[e.entryId].text}`).join('\n\n');
+  const sys = `You prepare three fragments from a person's own dream-and-journal entries, all connected by one recurring image. Return JSON only.
+For each entry produce:
+- "word": a single word or very short phrase (max 5 words) lifted from or sharply true to that entry — the one carrying the most unresolved weight. Specific, like a fragment of something larger. If an entry appears twice, use different words.
+- "essence": two to four sentences that carry the living core of the entry, in the entry's own voice (keep the first person where it is there). Nothing invented.
+- "unfinished_line": one quiet sentence that names what the entry approached but did not complete. It does not interpret.
+Also "tradition": the cultural tradition whose lore genuinely carries this image, chosen only from: ${_TRADITIONS.join(', ')}. If nothing connects honestly, "Alchemical".
+Format: {"tradition":"","entries":[{"word":"","essence":"","unfinished_line":""},{...},{...}]}`;
+  const out = _json(await _llm('claude-haiku-4-5', sys, `Recurring image: "${pat.key}" (appears in ${pat.count} entries)\n\n${list}`, 1400));
+  if (!out || !Array.isArray(out.entries) || out.entries.length < 3) return null;
+  const v = {
+    pattern: pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
+    tradition: _TRADITIONS.includes(out.tradition) ? out.tradition : 'Alchemical',
+    unfinished_entries: chosen.map((e, i) => ({ entry_id: e.entryId, word: String(out.entries[i].word || '').trim(), essence: String(out.entries[i].essence || '').trim(), unfinished_line: String(out.entries[i].unfinished_line || '').trim() }))
+  };
+  if (v.unfinished_entries.some(x => !x.word || !x.essence || !x.unfinished_line)) return null;
+  _openCache.set(ck, { t: Date.now(), v });
+  return v;
 }
 
-app.get('/api/cards/collection', authMiddleware, async (req, res) => {
-  try {
-    await checkCardUnlocks(req.userId);
-    const idx = await cardIndex(req.userId);
-    const ur = await db.query(`SELECT * FROM user_cards WHERE user_id=$1`, [req.userId]);
-    const cur = Object.fromEntries(ur.rows.map(r => [r.card_id, r]));
-    const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : null;
-    const tz = parseInt(req.query.tz, 10) || 0;
-    const sess = await db.query(
-      `SELECT card_id, COUNT(*)::int AS n,
-              BOOL_OR($2::date IS NOT NULL AND ((session_date AT TIME ZONE 'UTC') - ($3 || ' minutes')::interval)::date = $2::date) AS today
-         FROM card_sessions WHERE user_id=$1 GROUP BY card_id`, [req.userId, date, String(tz)]);
-    const sCount = Object.fromEntries(sess.rows.map(r => [r.card_id, r.n]));
-    const oq = await db.query(
-      `SELECT DISTINCT ON (card_id) card_id, open_question, question_answered FROM card_sessions
-        WHERE user_id=$1 AND open_question IS NOT NULL ORDER BY card_id, session_date DESC`, [req.userId]);
-    const openQ = Object.fromEntries(oq.rows.map(r => [r.card_id, { text: r.open_question, answered: r.question_answered }]));
-    const anyToday = sess.rows.some(r => r.today);
-    const now = Date.now();
-    const cards = CARDS.map(c => {
-      const u = cur[c.card_id] || { status: 'locked', fragments_collected: 0 };
-      const entries = idx[c.card_id];
-      const base = { card_id: c.card_id, territory: c.territory, status: u.status, fragments_collected: u.fragments_collected, count: entries.length };
-      if (u.status === 'locked') return base;
-      base.archetype = c.archetype;
-      base.lore = c.lore;
-      if (u.status === 'unlocked') {
-        base.title = c.title; base.unlocked_at = u.unlocked_at; base.unlock_context = u.unlock_context;
-        base.open_question = openQ[c.card_id] || null;
-      }
-      base.sessions = sCount[c.card_id] || 0;
-      base.doors_left = Math.max(0, 3 - (sCount[c.card_id] || 0));
-      base.recency = entries.reduce((a, e) => a + 1 / (1 + (now - new Date(e.date)) / (1000 * 60 * 60 * 24 * 14)), 0);
-      return base;
-    });
-    // eligible: the most active fragmentary pattern with a door still closed
-    let eligible = null;
-    if (CARDS_UNLIMITED || !anyToday) {
-      const el = cards.filter(c => c.status === 'fragmentary' && c.doors_left > 0).sort((a, b) => b.recency - a.recency)[0];
-      eligible = el ? el.card_id : null;
-    }
-    const rank = { unlocked: 0, fragmentary: 1, locked: 2 };
-    cards.sort((a, b) => {
-      if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status];
-      if (a.status === 'unlocked') return new Date(b.unlocked_at) - new Date(a.unlocked_at);
-      if (a.status === 'fragmentary') return b.fragments_collected - a.fragments_collected;
-      return _TERR_ORDER.indexOf(a.territory) - _TERR_ORDER.indexOf(b.territory);
-    });
-    cards.forEach(c => { delete c.recency; });
-    const earned = cards.filter(c => c.status === 'unlocked');
-    const terr = {}; _TERR_ORDER.forEach(t => { terr[t] = 0; });
-    cards.filter(c => c.status === 'unlocked').forEach(c => { terr[c.territory]++; });
-    res.json({
-      success: true, cards: earned, eligible: null, unlimited: CARDS_UNLIMITED
-    });
-  } catch (e) { console.error('collection error', e); res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/cards/check-unlocks', authMiddleware, async (req, res) => {
-  try { res.json({ success: true, changes: await checkCardUnlocks(req.userId) }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/cards/arrivals', authMiddleware, async (req, res) => {
-  try {
-    await checkCardUnlocks(req.userId);
-    const r = await db.query(
-      `UPDATE user_cards SET arrival_pending=FALSE WHERE user_id=$1 AND arrival_pending=TRUE
-        RETURNING card_id, status, fragments_collected, arrival_kind`, [req.userId]);
-    res.json({ success: true, arrivals: r.rows.map(x => ({ card_id: x.card_id, status: x.status, fragments_collected: x.fragments_collected, kind: x.arrival_kind,
-      archetype: _CARD_BY_ID[x.card_id].archetype, territory: _CARD_BY_ID[x.card_id].territory,
-      title: x.status === 'unlocked' ? _CARD_BY_ID[x.card_id].title : null })) });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/cards/session/:cardId', authMiddleware, async (req, res) => {
-  try {
-    const c = _CARD_BY_ID[req.params.cardId];
-    if (!c) return res.status(404).json({ error: 'No such card' });
-    await ensureUserCards(req.userId);
-    const u = (await db.query(`SELECT * FROM user_cards WHERE user_id=$1 AND card_id=$2`, [req.userId, c.card_id])).rows[0];
-    if (!u || u.status === 'locked') return res.status(403).json({ error: 'locked' });
-    const idx = await cardIndex(req.userId);
-    const entries = idx[c.card_id];
-    const uses = await _cardDoors(req.userId, c.card_id);
-    const doors = u.status === 'unlocked' ? [1, 2, 3] : [1, 2, 3].filter(d => !uses[d]);
-    const last = (await db.query(
-      `SELECT id, open_question, question_answered FROM card_sessions
-        WHERE user_id=$1 AND card_id=$2 AND open_question IS NOT NULL ORDER BY session_date DESC LIMIT 1`,
-      [req.userId, c.card_id])).rows[0];
-    const t0 = entries.length ? new Date(entries[0].date).getTime() : 0;
-    const t1 = entries.length ? new Date(entries[entries.length - 1].date).getTime() : 0;
-    res.json({
-      success: true,
-      card: { card_id: c.card_id, archetype: c.archetype, title: c.title, lore: c.lore, territory: c.territory },
-      status: u.status, fragments_collected: u.fragments_collected,
-      continuation: u.status === 'unlocked', doors,
-      last_question: last ? { text: last.open_question, answered: last.question_answered } : null,
-      symbol_count: entries.length,
-      constellation_data: entries.map(e => ({
-        date: e.date, territory: e.territory || 'first_light',
-        x: t1 > t0 ? (new Date(e.date).getTime() - t0) / (t1 - t0) : 0.5
-      }))
-    });
-  } catch (e) { console.error('session get', e); res.status(500).json({ error: e.message }); }
-});
-
-async function _fragmentLore(card, key) {
-  const cur = (await db.query(`SELECT fragment_lore FROM cards WHERE card_id=$1`, [card.card_id])).rows[0];
-  const fl = (cur && cur.fragment_lore) || {};
-  if (fl[key]) return fl[key];
-  const used = Object.values(fl).concat([card.lore]).map(t => String(t).slice(0, 90)).join('\n- ');
-  const sys = 'You write short passages of lore for a depth-psychology card collection. Each passage is 2 to 3 sentences, present tense, immediate, ' +
-    'like flavor text on a great game card. It drops the reader into a specific person in a specific, real historical or mythological moment ' +
-    'where this pattern played a decisive role. Use only well-documented history or well-known myth; never invent facts. ' +
-    'Do not explain the pattern, do not state a moral, do not say the person is an example of anything. Do not reuse a figure or story already used. ' +
-    'Return only the passage.';
-  const user = 'Pattern: ' + card.archetype.replace(/_/g, ' ') + ' (card: ' + card.title + ').\nAlready used (do not repeat these figures or stories):\n- ' + used;
-  let text = await cardLLM('claude-sonnet-4-6', sys, user, 300, 0.8);
-  text = text && text.trim().replace(/^["“]|["”]$/g, '');
-  if (!text || text.length < 40) return card.lore;
-  await db.query(
-    `UPDATE cards SET fragment_lore = COALESCE(fragment_lore,'{}'::jsonb) || jsonb_build_object($2::text, $3::text) WHERE card_id=$1`,
-    [card.card_id, String(key), text]);
-  return text;
+function _sessionPublic(r) {
+  return {
+    session_id: r.id, pattern: r.pattern_symbol, count: r.pattern_count, question: r.question, exchange: r.exchange || [],
+    words: [r.entry_word_one, r.entry_word_two, r.entry_word_three],
+    selected: { entry_id: r.selected_entry_id, word: r.selected_word, essence: r.entry_essence, unfinished_line: r.unfinished_line },
+    tradition: (r.open_payload && r.open_payload.tradition) || 'Alchemical',
+    entries: (r.open_payload && r.open_payload.unfinished_entries) || [],
+    recognized: !!r.recognition_turn, card_id: r.card_id
+  };
 }
+
+app.get('/api/cards/session/open', authMiddleware, async (req, res) => {
+  try {
+    await db.query(`UPDATE card_sessions SET abandoned=TRUE WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE AND started_at < NOW() - INTERVAL '48 hours'`, [req.userId]);
+    const act = (await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE ORDER BY started_at DESC LIMIT 1`, [req.userId])).rows[0];
+    if (act) return res.json({ success: true, active: _sessionPublic(act) });
+    const pat = await _selectPattern(req.userId);
+    if (!pat) return res.json({ success: true, pattern: null });
+    const v = await _openPayload(req.userId, pat);
+    if (!v) return res.json({ success: true, pattern: null });
+    res.json({ success: true, ...v });
+  } catch (e) { console.error('cards open', e); res.status(500).json({ error: e.message }); }
+});
 
 const _QUESTION_SYSTEM = `You are generating a single closing question for a depth psychology 
 session. The question must meet all of the following criteria:
@@ -1774,234 +1695,211 @@ session. The question must meet all of the following criteria:
 Return only the question. No preamble. No explanation. 
 No quotation marks. Nothing before or after.`;
 
-async function _closingQuestion(userId, card, lore, count, prevQ, entries) {
-  const recent = entries.slice(-3);
-  const lines = [];
-  for (const e of recent) {
-    const r = await db.query(`SELECT stages->'memoryRecord' AS m FROM dreams WHERE id=$1 AND user_id=$2`, [e.entryId, userId]);
-    const m = r.rows[0] && r.rows[0].m;
-    const imgs = (m && Array.isArray(m.images) ? m.images : []).slice(0, 3).map(i => i && i.symbol).filter(Boolean);
-    const eng = m && Array.isArray(m.images) && m.images[0] && m.images[0].engagement_level;
-    lines.push(`- ${String(e.date).slice(0, 10)} · territory: ${e.territory || 'unclear'} · engagement: ${eng || 'unclear'} · images: ${imgs.join(', ') || 'none recorded'}`);
-  }
-  const dom = await _dominantTerritory(userId);
-  const user =
-    `Archetype: ${card.archetype.replace(/_/g, ' ')}\nLore shown this session: ${lore}\n` +
-    `The person's current alchemical territory: ${dom || 'unclear'}\n` +
-    `This archetype has appeared ${count} times in their record.\n` +
-    `Three most recent entries where it appeared:\n${lines.join('\n') || '- none'}\n` +
-    (prevQ ? `Previous session's open question: ${prevQ.text}\nWas it answered: ${prevQ.answered ? 'yes' : 'no'}\n` : 'No previous session.\n');
-  let q = await cardLLM('claude-sonnet-4-6', _QUESTION_SYSTEM, user, 80, 0.9);
-  q = q && q.trim().replace(/^["“”]+|["“”]+$/g, '').split('\n')[0].trim();
-  if (!q || q.length < 8 || q.length > 200) {
-    const sym = (lines[lines.length - 1] || '').match(/images: ([^,\n]+)/);
-    q = sym && sym[1] !== 'none recorded' ? `Where were you standing the last time ${sym[1]} came?` : 'Where were you standing the last time it came?';
-  }
-  return q;
-}
-
-app.post('/api/cards/session/:cardId', authMiddleware, async (req, res) => {
+app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
   try {
-    const c = _CARD_BY_ID[req.params.cardId];
-    const door = parseInt(req.body && req.body.fragment_chosen, 10);
-    if (!c || ![1, 2, 3].includes(door)) return res.status(400).json({ error: 'cardId and fragment_chosen (1-3) required' });
-    await ensureUserCards(req.userId);
-    const u = (await db.query(`SELECT * FROM user_cards WHERE user_id=$1 AND card_id=$2`, [req.userId, c.card_id])).rows[0];
-    if (!u || u.status === 'locked') return res.status(403).json({ error: 'locked' });
-    const uses = await _cardDoors(req.userId, c.card_id);
-    if (u.status === 'fragmentary' && uses[door]) return res.status(409).json({ error: 'That door is already open' });
-    const idx = await cardIndex(req.userId);
-    const entries = idx[c.card_id];
-    const key = uses[door] ? door + 3 * uses[door] : door;      // door 1 → 1, then 4, 7 …
-    const lore = await _fragmentLore(c, key);
-    const prev = (await db.query(
-      `SELECT open_question AS text, question_answered AS answered FROM card_sessions
-        WHERE user_id=$1 AND card_id=$2 AND open_question IS NOT NULL ORDER BY session_date DESC LIMIT 1`,
-      [req.userId, c.card_id])).rows[0];
-    const question = await _closingQuestion(req.userId, c, lore, entries.length, prev, entries);
-    const terr = (await _dominantTerritory(req.userId)) || c.territory;
-    const ins = await db.query(
-      `INSERT INTO card_sessions (user_id, card_id, fragment_chosen, fragment_content, alchemical_territory_at_session, symbol_count_at_session, open_question, continuation)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-      [req.userId, c.card_id, door, JSON.stringify({ lore, question, territory: c.territory, key }), terr, entries.length, question, u.status === 'unlocked']);
-    const frags = u.status === 'fragmentary' ? Math.min(3, u.fragments_collected + 1) : u.fragments_collected;
-    const assembled = !!u.arrival_pending;
-    await db.query(
-      `UPDATE user_cards SET fragments_collected=$3, last_session_at=NOW(), arrival_pending=FALSE WHERE user_id=$1 AND card_id=$2`,
-      [req.userId, c.card_id, frags]);
-    res.json({ success: true, session_id: ins.rows[0].id, lore, question, status: u.status, fragments_collected: frags, assembled });
-  } catch (e) { console.error('session post', e); res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/cards/session/:sessionId/answered', authMiddleware, async (req, res) => {
-  try {
+    const b = req.body || {};
+    const pat = _normSym(b.pattern);
+    const hit = _openCache.get(req.userId + ':' + pat);
+    const v = hit && hit.v;
+    if (!v) return res.status(409).json({ error: 'session offer expired' });
+    const ents = v.unfinished_entries;
+    const idx = ents.findIndex(e => e.entry_id === b.selected_entry_id);
+    if (idx < 0) return res.status(400).json({ error: 'unknown entry' });
+    const sel = ents[idx];
+    await db.query(`UPDATE card_sessions SET abandoned=TRUE WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE`, [req.userId]);
+    const dom = await _dominantTerritory(req.userId);
+    let q = await _llm('claude-sonnet-4-6', _QUESTION_SYSTEM,
+      `Pattern: ${v.pattern}, appears in ${v.count} entries.\nThe fragment the person chose: "${sel.word}"\nThe entry's living core: ${sel.essence}\nWhat was unfinished: ${sel.unfinished_line}\nTheir current territory: ${dom}`, 80, 0.9);
+    q = q && q.trim().replace(/^["“”]+|["“”]+$/g, '').split('\n')[0].trim();
+    if (!q || q.length < 8 || q.length > 200) q = `Where were you standing when "${sel.word}" first came?`;
     const r = await db.query(
-      `UPDATE card_sessions SET question_answered=TRUE, question_answered_at=NOW(), answer_entry_id=$3
-        WHERE id=$1 AND user_id=$2 RETURNING id`, [req.params.sessionId, req.userId, (req.body && req.body.entry_id) || null]);
-    if (!r.rows.length) return res.status(404).json({ error: 'Not found' });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+      `INSERT INTO card_sessions (user_id, pattern_symbol, pattern_count, entry_word_one, entry_word_two, entry_word_three, selected_entry_id, selected_word,
+         entry_essence, unfinished_line, question, exchange, open_payload)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'[]',$12) RETURNING id`,
+      [req.userId, v.pattern, v.count, ents[0].word, ents[1].word, ents[2].word, sel.entry_id, sel.word, sel.essence, sel.unfinished_line, q, JSON.stringify(v)]);
+    res.json({ success: true, session_id: r.rows[0].id, question: q });
+  } catch (e) { console.error('cards start', e); res.status(500).json({ error: e.message }); }
 });
 
-
-// ── The one pattern: strongest unexamined, explored in conversation ─────────────
-const _TALK_SYSTEM = `You are Mandala, speaking in the warm, unhurried voice of Carl Jung. You are in conversation with one person about a single pattern that keeps returning in their own record. You are given what the record shows.
+const _MANDALA_SYSTEM = `You are Mandala, speaking in the warm, unhurried voice of Carl Jung. You are in an exchange with one person about a single recurring image in their own record, anchored in one entry they chose.
 Rules:
-— Speak only from what the record shows. Never invent details of a dream or a date.
+— Speak only from what the record shows. Never invent details of a dream.
 — Observe before you interpret. Stay close to the image.
-— Short: one to three brief paragraphs, often less. At most one question per reply, and many replies have none.
+— Short: one to three brief paragraphs, often less. At most one question per reply; many replies have none.
 — If the person resists, doubts or pushes back, stay with it warmly. Do not defend your reading.
 — Never mention cards, collections, unlocking, levels or games. Plain prose, no lists.`;
-
-async function _patternSymbol(userId, cardId) {
-  const r = await db.query(`SELECT symbol, entry_id FROM symbol_index WHERE user_id=$1`, [userId]);
-  const m = {};
-  r.rows.forEach(x => { if (_CARD_RX[cardId].test(x.symbol)) { (m[x.symbol] = m[x.symbol] || new Set()).add(x.entry_id); } });
-  const top = Object.entries(m).sort((a, b) => b[1].size - a[1].size)[0];
-  return top ? top[0] : _CARD_BY_ID[cardId].archetype.replace(/_/g, ' ');
-}
-async function _patternRecord(userId, entries, symbol, count) {
-  const lines = [];
-  for (const e of entries.slice(-3)) {
-    const r = await db.query(`SELECT stages->'memoryRecord' AS m FROM dreams WHERE id=$1 AND user_id=$2`, [e.entryId, userId]);
-    const m = r.rows[0] && r.rows[0].m;
-    const imgs = (m && Array.isArray(m.images) ? m.images : []).slice(0, 3).map(i => i && i.symbol).filter(Boolean);
-    lines.push(`- ${String(e.date).slice(0, 10)} · territory: ${e.territory || 'unclear'} · images: ${imgs.join(', ') || 'none recorded'}`);
-  }
-  const dom = await _dominantTerritory(userId);
-  return `THE RECORD\nPattern image: "${symbol}". It has appeared in ${count} entries` +
-    (entries.length ? `, first ${String(entries[0].date).slice(0, 10)}, most recently ${String(entries[entries.length - 1].date).slice(0, 10)}` : '') +
-    `.\nThe person's current alchemical territory: ${dom || 'unclear'}.\nThe three most recent entries where it appeared:\n${lines.join('\n')}`;
-}
-async function _talkLLM(model, system, msgs, maxTokens) {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
-  try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: msgs })
-    });
-    const d = await r.json();
-    return (d.content && d.content[0] && d.content[0].text) || null;
-  } catch (e) { console.error('talk LLM', e.message); return null; }
-}
-async function _pickPattern(userId) {
-  await ensureUserCards(userId);
-  const ur = await db.query(`SELECT card_id, status FROM user_cards WHERE user_id=$1`, [userId]);
-  const earned = new Set(ur.rows.filter(r => r.status === 'unlocked').map(r => r.card_id));
-  const prog = await db.query(
-    `SELECT card_id FROM card_sessions WHERE user_id=$1 AND fragment_chosen=0 ORDER BY session_date DESC`, [userId]);
-  const inProg = prog.rows.find(r => !earned.has(r.card_id));
-  const idx = await cardIndex(userId);
-  if (inProg) return { card: _CARD_BY_ID[inProg.card_id], entries: idx[inProg.card_id] };
-  const now = Date.now();
-  let best = null, bestScore = 0;
-  for (const c of CARDS) {
-    if (earned.has(c.card_id)) continue;
-    const es = idx[c.card_id];
-    if (es.length < 2) continue;
-    const s = es.reduce((a, e) => a + 1 / (1 + (now - new Date(e.date)) / (1000 * 60 * 60 * 24 * 14)), 0);
-    if (s > bestScore) { bestScore = s; best = c; }
-  }
-  return best ? { card: best, entries: idx[best.card_id] } : null;
-}
-async function _convRow(userId, cardId) {
-  return (await db.query(`SELECT id, fragment_content FROM card_sessions WHERE user_id=$1 AND card_id=$2 AND fragment_chosen=0 ORDER BY id DESC LIMIT 1`, [userId, cardId])).rows[0];
-}
-
-app.get('/api/cards/pattern', authMiddleware, async (req, res) => {
-  try {
-    const pk = await _pickPattern(req.userId);
-    if (!pk) return res.json({ success: true, pattern: null });
-    const { card, entries } = pk;
-    const symbol = await _patternSymbol(req.userId, card.card_id);
-    let row = await _convRow(req.userId, card.card_id);
-    if (!row) {
-      const rec = await _patternRecord(req.userId, entries, symbol, entries.length);
-      let open = await _talkLLM('claude-sonnet-4-6', _TALK_SYSTEM + '\nWrite only your opening line: one or two sentences, under 40 words, an observation and not a question, about this image and how often it has returned.',
-        [{ role: 'user', content: rec }], 150);
-      open = open && open.trim();
-      if (!open || open.length < 10) open = `"${symbol}" has come back ${entries.length} times. It was there again the last time it appeared.`;
-      const ins = await db.query(
-        `INSERT INTO card_sessions (user_id, card_id, fragment_chosen, fragment_content, symbol_count_at_session, alchemical_territory_at_session)
-         VALUES ($1,$2,0,$3,$4,$5) RETURNING id, fragment_content`,
-        [req.userId, card.card_id, JSON.stringify({ symbol, messages: [{ role: 'assistant', content: open }] }), entries.length, card.territory]);
-      row = ins.rows[0];
-    }
-    const fc = row.fragment_content || {};
-    res.json({ success: true, pattern: { card_id: card.card_id, symbol: fc.symbol || symbol, count: entries.length, messages: fc.messages || [] } });
-  } catch (e) { console.error('pattern', e); res.status(500).json({ error: e.message }); }
-});
-
-const _JUDGE_SYSTEM = `You read a conversation between a person and a depth-psychology guide about a pattern in the person's inner life.
+const _JUDGE_SYSTEM = `You read an exchange between a person and a depth-psychology guide about a recurring image in the person's inner life.
 Decide: has the person moved from observing or describing the pattern to recognizing themselves in it? Recognition includes personal admission, emotional contact, and also resistance, defensiveness or "that's not me" said with feeling. Mere curiosity, agreement in the abstract, or describing the images does not count.
 Answer with exactly one of: yes / not yet`;
+const _cardGen = new Map();
 
-app.post('/api/cards/talk', authMiddleware, async (req, res) => {
+function _sessionContext(s) {
+  return `Recurring image: "${s.pattern_symbol}" (in ${s.pattern_count} entries). The entry they chose, in its own voice: ${s.entry_essence}\nWhat it left unfinished: ${s.unfinished_line}`;
+}
+app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
   try {
-    const cardId = req.body && req.body.card_id;
+    const sid = parseInt(req.body && req.body.session_id, 10);
     const message = String((req.body && req.body.message) || '').trim().slice(0, 2000);
-    const card = _CARD_BY_ID[cardId];
-    if (!card || !message) return res.status(400).json({ error: 'card_id and message required' });
-    const u = (await db.query(`SELECT status FROM user_cards WHERE user_id=$1 AND card_id=$2`, [req.userId, cardId])).rows[0];
-    if (u && u.status === 'unlocked') return res.status(409).json({ error: 'already earned' });
-    const row = await _convRow(req.userId, cardId);
-    if (!row) return res.status(404).json({ error: 'no conversation' });
-    const fc = row.fragment_content || { messages: [] };
-    const msgs = (fc.messages || []).concat([{ role: 'user', content: message }]);
-    const idx = await cardIndex(req.userId);
-    const entries = idx[cardId];
-    const rec = await _patternRecord(req.userId, entries, fc.symbol || card.archetype, entries.length);
-    const convo = [{ role: 'user', content: rec + '\n\n(The person opens the section and reads your first line.)' }].concat(msgs.slice(-14));
-    let reply = await _talkLLM('claude-sonnet-4-6', _TALK_SYSTEM, convo, 450);
-    reply = reply && reply.trim();
-    if (!reply) reply = 'Stay with that a moment. I am listening.';
-    msgs.push({ role: 'assistant', content: reply });
-    const turns = msgs.filter(m => m.role === 'user').length;
-    let arrived = null;
-    if (turns >= 3) {
-      const transcript = msgs.slice(-12).map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
-      const v = await _talkLLM('claude-haiku-4-5', _JUDGE_SYSTEM, [{ role: 'user', content: transcript }], 8);
-      if (v && /^\s*yes/i.test(v)) {
-        const ctx = { symbol_count: entries.length, archetype: card.archetype, entries: entries.slice(-6).map(e => e.entryId),
-          territory: (entries.length && entries[entries.length - 1].territory) || (await _dominantTerritory(req.userId)) || card.territory, via: 'recognition' };
-        await db.query(
-          `UPDATE user_cards SET status='unlocked', fragments_collected=3, unlocked_at=NOW(), unlock_context=$3, arrival_pending=FALSE, changed_at=NOW()
-            WHERE user_id=$1 AND card_id=$2`, [req.userId, cardId, JSON.stringify(ctx)]);
-        fc.arrived = true;
-        arrived = { card_id: cardId, archetype: card.archetype, territory: card.territory, title: card.title, lore: card.lore };
-      }
+    if (!sid || !message) return res.status(400).json({ error: 'session_id and message required' });
+    const s = (await db.query(`SELECT * FROM card_sessions WHERE id=$1 AND user_id=$2`, [sid, req.userId])).rows[0];
+    if (!s || s.completed || s.abandoned) return res.status(409).json({ error: 'session is closed' });
+    const ex = (s.exchange || []).concat([{ role: 'user', content: message }]);
+    const turns = ex.filter(m => m.role === 'user').length;
+    const ending = ex.length + 1 >= 12 && !s.recognition_turn;   // twelve messages without recognition: close honestly
+    const convo = [{ role: 'user', content: _sessionContext(s) + '\n\n(The exchange begins with your question to them.)' },
+      { role: 'assistant', content: s.question }].concat(ex.slice(-14));
+    const sys = ending ? _MANDALA_SYSTEM + '\nThis is the last reply of the exchange. Offer a short closing reflection that holds what was said without forcing a conclusion.' : _MANDALA_SYSTEM;
+    let reply = await _llm('claude-sonnet-4-6', sys, convo, 450);
+    reply = (reply && reply.trim()) || 'Stay with that a moment. I am listening.';
+    ex.push({ role: 'assistant', content: reply });
+    let recognition = 'not yet', recTurn = 0, signal = '';
+    if (!ending && turns >= 2) {
+      const tr = `GUIDE'S QUESTION: ${s.question}\n` + ex.map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
+      const v = await _llm('claude-haiku-4-5', _JUDGE_SYSTEM, tr, 8);
+      if (v && /^\s*yes/i.test(v)) { recognition = 'yes'; recTurn = turns; signal = message; }
     }
-    fc.messages = msgs;
-    await db.query(`UPDATE card_sessions SET fragment_content=$2, symbol_count_at_session=$3 WHERE id=$1`, [row.id, JSON.stringify(fc), entries.length]);
-    res.json({ success: true, reply, arrived });
-  } catch (e) { console.error('talk', e); res.status(500).json({ error: e.message }); }
+    await db.query(
+      `UPDATE card_sessions SET exchange=$2, recognition_turn=COALESCE(NULLIF($3,0), recognition_turn), recognition_signal=CASE WHEN $3>0 THEN $4 ELSE recognition_signal END,
+              completed=$5 WHERE id=$1`, [sid, JSON.stringify(ex), recTurn, signal, ending]);
+    if (recognition === 'yes') {
+      _cardGen.set(sid, buildCard(req.userId, sid).catch(e => { console.error('buildCard', e); return null; }));
+      return res.json({ success: true, reply, recognition: 'yes', card_generating: true });
+    }
+    res.json({ success: true, reply, recognition: 'not yet', ended: ending });
+  } catch (e) { console.error('cards exchange', e); res.status(500).json({ error: e.message }); }
 });
 
-// Brief block: counts + open questions (weight 0.75; 0.25 once answered)
+// ── generation: tradition → story + arrival line → card; image arrives later ──
+const _CONNECTION_RX = /\b(like you|just as you|this mirrors|mirrors your|similarly|as you did|as you have|your own)\b/i;
+async function _tradition(ctx, forceAlch) {
+  const sys = `You choose whose story carries this pattern, for a depth-psychology record. Return JSON only:
+{"tradition":"","figure":"","moment":"","mirror":"","atmosphere":"","pattern_personal":"","confidence":0.0}
+- tradition: one of ${_TRADITIONS.join(' | ')}${forceAlch ? ' — it MUST be "Alchemical"' : ''}.
+- figure: a real historical or well-attested mythological figure, never invented.
+- moment: the specific moment from their story that mirrors the pattern, concrete.
+- mirror: what the person just did in this exchange that this moment mirrors (private; for the storyteller).
+- atmosphere: the light quality in a few words.
+- pattern_personal: ONE sentence capturing how this symbol moved through this specific life over this period, drawn from the record.
+- confidence: 0 to 1, how genuinely the tradition connects to the pattern, the entry or the record. If no honest connection exists, choose the tradition that best carries the universal expression, not the most exotic.
+Avoid repeating a figure or tradition already used for this pattern.`;
+  return _json(await _llm('claude-haiku-4-5', sys, ctx, 500));
+}
+async function _svgImage(c) {
+  const style = _TRAD_STYLE[c.tradition] || _TRAD_STYLE['Alchemical'];
+  const sys = `You are an illustrator producing one SVG image for a card. Output ONLY a single <svg> element, viewBox="0 0 300 280". Use only paths, shapes, groups, gradients and transforms. No text, no <image>, no scripts, no external references, no filters that fetch anything. Keep it under 9000 characters. It should read as a flat, stylised, hand-made image in the stated style — a single symbolic scene, strong composition, no photography.`;
+  const user = `STYLE: ${style}\nCONTENT: The figure is ${c.figure}. The scene is ${c.moment}. The symbolic element present is ${c.pattern}.\nATMOSPHERE: The light quality is ${_ATMOS[c.territory] || 'dawn'} (${c.atmosphere}). Accent color: ${_TERR_COLOR[c.territory]}.`;
+  const out = await _llm('claude-sonnet-4-6', sys, user, 5000, 0.8);
+  return _cleanSvg(out);
+}
+function _cleanSvg(s) {
+  if (!s) return null;
+  const m = String(s).match(/<svg[\s\S]*<\/svg>/i);
+  if (!m) return null;
+  let v = m[0];
+  if (v.length > 40000) return null;
+  if (/<script|<foreignObject|<image|<iframe|<use|<style|<a\s|\son\w+\s*=|javascript:|https?:|data:|@import/i.test(v)) return null;  // moderation: anything that could fetch or run
+  v = v.replace(/<svg([^>]*)>/i, (all, a) => '<svg' + a.replace(/\s(width|height|preserveAspectRatio)="[^"]*"/gi, '') + ' width="100%" height="100%" preserveAspectRatio="xMidYMid slice">');
+  return v;
+}
+
+async function buildCard(userId, sid) {
+  const s = (await db.query(`SELECT * FROM card_sessions WHERE id=$1 AND user_id=$2`, [sid, userId])).rows[0];
+  if (!s) throw new Error('no session');
+  if (s.card_id) return _cardRow((await db.query(`SELECT * FROM collection_cards WHERE id=$1`, [s.card_id])).rows[0]);
+  const terr = await _dominantTerritory(userId);
+  const prior = (await db.query(`SELECT figure, tradition FROM collection_cards WHERE user_id=$1 AND pattern_key=$2`, [userId, _normSym(s.pattern_symbol)])).rows;
+  const top = (await db.query(`SELECT symbol, COUNT(DISTINCT entry_id) n FROM symbol_index WHERE user_id=$1 GROUP BY symbol ORDER BY n DESC LIMIT 6`, [userId])).rows.map(r => `${r.symbol} (${r.n})`).join(', ');
+  const hint = (s.open_payload && s.open_payload.tradition) || 'Alchemical';
+  const ex = (s.exchange || []).map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
+  const ctx = `Pattern: ${s.pattern_symbol} (in ${s.pattern_count} entries)\nTerritory now: ${terr}\nMost frequent symbols across their record: ${top}\nTradition suggested when the session opened: ${hint}\nThe entry that surfaced: ${s.entry_essence}\nAlready used for this pattern: ${prior.map(p => p.figure + ' / ' + p.tradition).join('; ') || 'nothing'}\n\nThe exchange:\n${ex}`;
+  let t = await _tradition(ctx, false);
+  if (!t || !t.figure || !t.moment || !_TRADITIONS.includes(t.tradition) || Number(t.confidence) < 0.45) {
+    t = await _tradition(ctx, true) || {};
+    t.tradition = 'Alchemical';
+  }
+  const card = {
+    pattern: _normSym(s.pattern_symbol), tradition: t.tradition || 'Alchemical', figure: t.figure || 'Mercurius',
+    moment: t.moment || 'the moment the sealed vessel is first opened', mirror: t.mirror || 'the person recognized what they had been describing as their own',
+    atmosphere: t.atmosphere || 'a pale, clearing light', personal: t.pattern_personal || `${_titleCase(s.pattern_symbol)} kept returning, each time a little nearer.`,
+    territory: terr
+  };
+  const storySys = `You tell a story for a depth-psychology collection, in the unhurried voice Mandala uses throughout. Write the story of ${card.figure} at ${card.moment} as narrative — specific, alive, never academic. The story should mirror the following without ever explaining it: ${card.mirror}. The reader should feel the connection without being told what it is. Under 400 words. No headers. No lists. Flowing prose. Never address the reader as "you". Never write "like you", "just as", "this mirrors", "similarly". Return only the story.`;
+  const lineSys = `Write ONE line (under 28 words) for a personal record, saying what shifted in this exchange. Not a summary of what was said — a record of what moved. It must be built from the person's actual words at the moment of recognition, so it could not have been written without reading them. Plain, true, second person ("you"). Examples of register: "This arrived when you stopped describing it and recognized it as yours." / "The resistance you brought to this question was the answer to it." Return only the line.`;
+  const writeStory = async () => {
+    for (let i = 0; i < 3; i++) { const r = await _llm('claude-sonnet-4-6', storySys, `Figure: ${card.figure}\nMoment: ${card.moment}`, 900, 0.9); const x = r && r.trim(); if (x && !_CONNECTION_RX.test(x)) return x; if (x && i === 2) return x.replace(_CONNECTION_RX, ''); }
+    return `${card.figure} stands at ${card.moment}, and the whole of it is still unspoken.`;
+  };
+  const [story, lineRaw] = await Promise.all([
+    writeStory(),
+    _llm('claude-sonnet-4-6', lineSys, `The person's words at the turn of recognition: "${s.recognition_signal}"\nThe full exchange:\n${ex}`, 90, 0.8)
+  ]);
+  const arrival = (lineRaw && lineRaw.trim().replace(/^["“”]+|["“”]+$/g, '')) || 'This arrived when you stopped describing it and recognized it as yours.';
+  const name = _titleCase(s.pattern_symbol);
+  const ins = await db.query(
+    `INSERT INTO collection_cards (user_id, pattern_symbol, pattern_key, pattern_personal, tradition, figure, historical_moment, mirror, story, image_pending,
+        style, atmosphere, territory, territory_color, entry_id, entry_essence, arrival_line, session_id, card_name, card_date)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
+    [userId, s.pattern_symbol, card.pattern, card.personal, card.tradition, card.figure, card.moment, card.mirror, story,
+     _TRAD_STYLE[card.tradition] || _TRAD_STYLE['Alchemical'], card.atmosphere, card.territory, _TERR_COLOR[card.territory], s.selected_entry_id, s.entry_essence, arrival, sid, name, _monthYear()]);
+  const row = ins.rows[0];
+  await db.query(`UPDATE card_sessions SET card_id=$2, card_arrived_at=NOW(), completed=TRUE WHERE id=$1`, [sid, row.id]);
+  // the image takes its time; the card does not wait for it
+  _svgImage({ ...card, pattern: s.pattern_symbol }).then(async svg => {
+    await db.query(`UPDATE collection_cards SET image_svg=$2, image_failed=$3, image_pending=FALSE WHERE id=$1`, [row.id, svg, !svg]);
+  }).catch(async e => { console.error('card image', e.message); await db.query(`UPDATE collection_cards SET image_failed=TRUE, image_pending=FALSE WHERE id=$1`, [row.id]); });
+  return _cardRow(row);
+}
+function _cardRow(r) {
+  return {
+    id: r.id, pattern: r.pattern_symbol, pattern_personal: r.pattern_personal, tradition: r.tradition, figure: r.figure, story: r.story,
+    image_svg: r.image_svg || null, image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
+    territory: r.territory, territory_color: r.territory_color, entry_essence: r.entry_essence, arrival_line: r.arrival_line,
+    earned_at: r.earned_at, card_name: r.card_name, card_date: r.card_date
+  };
+}
+
+app.post('/api/cards/generate', authMiddleware, async (req, res) => {
+  try {
+    const sid = parseInt(req.body && req.body.session_id, 10);
+    const s = (await db.query(`SELECT id, recognition_turn FROM card_sessions WHERE id=$1 AND user_id=$2`, [sid, req.userId])).rows[0];
+    if (!s || !s.recognition_turn) return res.status(409).json({ error: 'no recognition yet' });
+    if (!_cardGen.has(sid)) _cardGen.set(sid, buildCard(req.userId, sid).catch(e => { console.error('buildCard', e); return null; }));
+    const card = await _cardGen.get(sid);
+    _cardGen.delete(sid);
+    if (!card) return res.status(500).json({ error: 'card could not be built' });
+    res.json({ success: true, card });
+  } catch (e) { console.error('cards generate', e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/cards/collection', authMiddleware, async (req, res) => {
+  try {
+    const r = await db.query(`SELECT * FROM collection_cards WHERE user_id=$1`, [req.userId]);
+    const cards = r.rows.map(_cardRow).sort((a, b) => (_TERR_ORDER.indexOf(a.territory) - _TERR_ORDER.indexOf(b.territory)) || (new Date(b.earned_at) - new Date(a.earned_at)));
+    res.json({ success: true, cards });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/api/cards/:id', authMiddleware, async (req, res) => {
+  try {
+    const r = (await db.query(`SELECT * FROM collection_cards WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId])).rows[0];
+    if (!r) return res.status(404).json({ error: 'Not found' });
+    res.json({ success: true, card: _cardRow(r) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/cards/:id/view', authMiddleware, async (req, res) => {
+  try { await db.query(`UPDATE collection_cards SET view_count=view_count+1 WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/cards/:id/flag-image', authMiddleware, async (req, res) => {
+  try { await db.query(`UPDATE collection_cards SET image_svg=NULL, image_failed=TRUE, image_pending=FALSE WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Brief block: what has been named, held as background awareness (never quoted)
 async function cardsBriefBlock(userId) {
   try {
-    await ensureUserCards(userId);
-    const ur = await db.query(`SELECT status, card_id FROM user_cards WHERE user_id=$1`, [userId]);
-    const unlocked = ur.rows.filter(r => r.status === 'unlocked').length;
-    const fragmentary = ur.rows.filter(r => r.status === 'fragmentary').length;
-    const idx = await cardIndex(userId);
-    const now = Date.now();
-    let best = null, bestScore = 0;
-    for (const c of CARDS) {
-      const s = idx[c.card_id].reduce((a, e) => a + 1 / (1 + (now - new Date(e.date)) / (1000 * 60 * 60 * 24 * 14)), 0);
-      if (s > bestScore) { bestScore = s; best = c.archetype; }
-    }
-    const qs = await db.query(
-      `SELECT DISTINCT ON (card_id) card_id, open_question, question_answered, session_date
-         FROM card_sessions WHERE user_id=$1 AND open_question IS NOT NULL ORDER BY card_id, session_date DESC`, [userId]);
-    const open = qs.rows.map(q => ({
-      card_id: q.card_id, question: q.open_question,
-      session_date: new Date(q.session_date).toISOString().slice(0, 10), answered: q.question_answered
-    }));
-    return { cards: { unlocked_count: unlocked, fragmentary_count: fragmentary, most_active_archetype: best, open_questions: open } };
-  } catch (e) { console.error('cards brief', e.message); return { cards: { unlocked_count: 0, fragmentary_count: 0, most_active_archetype: null, open_questions: [] } }; }
+    const r = await db.query(`SELECT pattern_symbol, tradition, figure, arrival_line, territory FROM collection_cards WHERE user_id=$1 ORDER BY earned_at DESC LIMIT 6`, [userId]);
+    return { cards: { earned_count: r.rows.length, recent: r.rows.map(x => ({ pattern: x.pattern_symbol, tradition: x.tradition, figure: x.figure, line: x.arrival_line, territory: x.territory })) } };
+  } catch (e) { return { cards: { earned_count: 0, recent: [] } }; }
 }
 
 
@@ -3317,6 +3215,6 @@ app.post('/api/analyst/note', analystAuthMiddleware, async (req, res) => {
 
 // ── Start ──────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
-initDB().then(() => seedCards()).then(() => {
+initDB().then(() => {
   app.listen(PORT, () => console.log('Mandala Cloud running on port ' + PORT));
 }).catch(e => { console.error('DB init failed:', e); process.exit(1); });
