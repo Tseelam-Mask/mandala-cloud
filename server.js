@@ -123,6 +123,7 @@ async function initDB() {
       image_svg TEXT,
       image_data TEXT,
       image_credit TEXT,
+      image_flagged BOOLEAN DEFAULT FALSE,
       image_pending BOOLEAN DEFAULT FALSE,
       image_failed BOOLEAN DEFAULT FALSE,
       style TEXT NOT NULL,
@@ -163,6 +164,7 @@ async function initDB() {
     );
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_data TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_credit TEXT;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_flagged BOOLEAN DEFAULT FALSE;
     CREATE INDEX IF NOT EXISTS collection_cards_user_territory ON collection_cards (user_id, territory, earned_at DESC);
     CREATE INDEX IF NOT EXISTS card_sessions_user ON card_sessions (user_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS feedback (
@@ -1813,7 +1815,7 @@ Avoid repeating a figure or tradition already used for this pattern.`;
 }
 // The card's picture is a real artwork: a public-domain painting, print or manuscript page from the Met or the
 // Art Institute of Chicago, chosen to fit the story. Two small Haiku calls (search terms, then a pick); nothing is generated.
-const _2D = /paint|print|drawing|illustrat|manuscript|miniature|folio|album|scroll|leaf|woodcut|engraving|etching|watercolor|pastel|lithograph|tapestry|relief|fresco|icon|panel|plate/i;
+const _2D = /paint|vase|amphora|kylix|krater|hydria|print|drawing|illustrat|manuscript|miniature|folio|album|scroll|leaf|woodcut|engraving|etching|watercolor|pastel|lithograph|tapestry|relief|fresco|icon|panel|plate/i;
 const _NOPE = /coin|medal|jewel|armor|sword|dagger|helmet|textile fragment|button|ring|bead|pin\b/i;
 async function _getJson(url, ms) {
   const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), ms || 15000);
@@ -1836,18 +1838,25 @@ async function _aicCandidates(q) {
       .map(o => ({ src: 'Art Institute of Chicago', title: o.title, who: String(o.artist_display || '').split('\n')[0], date: o.date_display || '', img: `https://www.artic.edu/iiif/2/${o.image_id}/full/600,/0/default.jpg` }));
   } catch (e) { console.error('aic search', e.message); return []; }
 }
+const _TRAD_FALLBACK = {
+  'Indian epic': ['Mahabharata', 'Ramayana', 'Rajput painting'], 'Indian classical': ['Hindu deity painting', 'Rajput painting', 'Pahari painting'],
+  'Chinese': ['Chinese figure painting', 'Chinese landscape'], 'Greek': ['Greek myth vase', 'red-figure'], 'Celtic': ['illuminated manuscript Celtic', 'Irish'],
+  'Norse': ['Norse mythology', 'Viking'], 'Egyptian': ['Egyptian tomb painting', 'Book of the Dead'], 'Sufi': ['Persian miniature', 'Safavid painting'],
+  'Alchemical': ['alchemy', 'alchemical emblem'], 'Medieval European': ['illuminated manuscript', 'Gothic painting'], 'Renaissance': ['Renaissance painting', 'Italian Renaissance'],
+  'Mesoamerican': ['Aztec codex', 'Maya'], 'Buddhist': ['Buddhist painting', 'Bodhisattva painting'], 'Shinto': ['ukiyo-e', 'Japanese painting']
+};
 async function _paintingFor(c) {
   const p = _json(await _llm('claude-haiku-4-5',
     'You help find a real artwork in museum collections (Metropolitan Museum, Art Institute of Chicago) to illustrate a story. Return JSON only: {"queries":["","",""]} — three SHORT search phrases (1-4 words each), most specific first, using the names, places, epics or subjects museums would catalogue (e.g. "Arjuna Krishna", "Mahabharata", "Kurukshetra battle"). No adjectives, no abstract words.',
     `Figure: ${c.figure}\nTradition: ${c.tradition}\nMoment: ${c.moment}\nStory opening: ${String(c.story).slice(0, 420)}`, 120));
-  const queries = ((p && p.queries) || [c.figure, `${c.figure} ${c.tradition}`, c.tradition]).map(x => String(x).trim()).filter(Boolean).slice(0, 3);
+  const queries = ((p && p.queries) || [c.figure, `${c.figure} ${c.tradition}`]).concat([c.figure], _TRAD_FALLBACK[c.tradition] || [c.tradition]).map(x => String(x).trim()).filter((x, i, a) => x && a.indexOf(x) === i).slice(0, 6);
   const lists = await Promise.all(queries.flatMap(q => [_metCandidates(q), _aicCandidates(q)]));
   const seen = new Set(); const cands = [];
   for (const l of lists) for (const x of l) { if (!seen.has(x.img)) { seen.add(x.img); cands.push(x); } }
   if (!cands.length) return null;
-  const pool = cands.slice(0, 14);
+  const pool = cands.slice(0, 24);
   const pick = _json(await _llm('claude-haiku-4-5',
-    'Choose the one artwork that best illustrates this story: its figure, its setting, its mood. It must be modest (no nudity), not violent or gory, and show people or a scene rather than a bare object. If none is a good honest fit, answer -1. Return JSON only: {"pick": number}',
+    'Choose the one artwork that best illustrates this story: its figure, its setting, its mood. It must be modest (no nudity), not violent or gory, and prefer people or a scene over a bare object. A loosely fitting artwork from the right tradition is better than none — answer -1 only if every option is nude, violent or unrelated. Return JSON only: {"pick": number}',
     `Story figure: ${c.figure} (${c.tradition}). Moment: ${c.moment}\n\nArtworks:\n` + pool.map((x, i) => `${i}: ${x.title} — ${x.who} ${x.date} (${x.src})`).join('\n'), 40));
   const i = pick && Number.isInteger(pick.pick) ? pick.pick : -1;
   if (i < 0 || i >= pool.length) return null;
@@ -1951,8 +1960,26 @@ app.post('/api/cards/:id/view', authMiddleware, async (req, res) => {
   try { await db.query(`UPDATE collection_cards SET view_count=view_count+1 WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
+const _repainting = new Set();
+app.post('/api/cards/:id/repaint', authMiddleware, async (req, res) => {
+  const id = parseInt(req.params.id, 10) || 0;
+  try {
+    const r = (await db.query(`SELECT * FROM collection_cards WHERE id=$1 AND user_id=$2`, [id, req.userId])).rows[0];
+    if (!r) return res.status(404).json({ error: 'Not found' });
+    if (r.image_flagged || (r.image_data && r.image_credit)) return res.json({ success: true, card: _cardRow(r) });
+    if (_repainting.has(id)) return res.json({ success: true, card: _cardRow(r), busy: true });
+    _repainting.add(id);
+    try {
+      const pic = await _paintingFor({ figure: r.figure, tradition: r.tradition, moment: r.historical_moment, story: r.story });
+      // a picture that was generated earlier is replaced by an artwork; with no artwork found it is withdrawn rather than kept
+      await db.query(`UPDATE collection_cards SET image_data=$2, image_credit=$3, image_failed=$4, image_pending=FALSE WHERE id=$1`, [id, pic && pic.data, pic && pic.credit, !pic]);
+    } finally { _repainting.delete(id); }
+    const n = (await db.query(`SELECT * FROM collection_cards WHERE id=$1`, [id])).rows[0];
+    res.json({ success: true, card: _cardRow(n) });
+  } catch (e) { console.error('repaint', e.message); res.status(500).json({ error: e.message }); }
+});
 app.post('/api/cards/:id/flag-image', authMiddleware, async (req, res) => {
-  try { await db.query(`UPDATE collection_cards SET image_data=NULL, image_failed=TRUE, image_pending=FALSE WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
+  try { await db.query(`UPDATE collection_cards SET image_data=NULL, image_credit=NULL, image_failed=TRUE, image_flagged=TRUE, image_pending=FALSE WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
