@@ -1555,6 +1555,15 @@ async function _llm(model, system, messages, maxTokens, temperature) {
 function _json(s) { try { const m = String(s || '').match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : null; } catch (e) { return null; } }
 function _terrOf(a) { const s = String(a || '').toLowerCase(); for (const k of Object.keys(_TERR_OF)) if (s.includes(k)) return _TERR_OF[k]; return null; }
 function _normSym(s) { return String(s || '').toLowerCase().trim().replace(/^(a|an|the|my|your|his|her|their|our)\s+/, '').replace(/\s+/g, ' '); }
+function _cleanFigure(f) {
+  f = String(f || '').split(/\s+(?:as|in|at|when|who|during|before|after|with)\s+|[—–:;(,]/i)[0].trim();
+  const w = f.split(/\s+/).slice(0, 4).join(' ');
+  return w.slice(0, 32);
+}
+function _niceTitle(s) {
+  const small = new Set(['a', 'an', 'the', 'of', 'at', 'in', 'on', 'to', 'and', 'for', 'with', 'by']);
+  return String(s || '').split(/\s+/).map((w, i) => (i > 0 && small.has(w.toLowerCase())) ? w.toLowerCase() : w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+}
 function _titleCase(s) { return String(s || '').replace(/(^|\s)(\S)/g, (_, a, b) => a + b.toUpperCase()); }
 function _monthYear(d) { return new Date(d || Date.now()).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }); }
 
@@ -1664,7 +1673,7 @@ const _ARCH_WORDS = /^(the )?(shadow|anima|animus|self|persona|hero|mother|fathe
 function _cleanName(n) {
   n = String(n || '').replace(/["“”.]/g, '').trim();
   if (!n || n.length > 40 || _ARCH_WORDS.test(n)) return '';
-  return _titleCase(n);
+  return _niceTitle(n);
 }
 function _sessionPublic(r) {
   return {
@@ -1791,7 +1800,7 @@ async function _tradition(ctx, forceAlch) {
   const sys = `You choose whose story carries this pattern, for a depth-psychology record. Return JSON only:
 {"tradition":"","figure":"","moment":"","mirror":"","atmosphere":"","pattern_personal":"","confidence":0.0}
 - tradition: one of ${_TRADITIONS.join(' | ')}${forceAlch ? ' — it MUST be "Alchemical"' : ''}.
-- figure: a real historical or well-attested mythological figure, never invented.
+- figure: a real historical or well-attested mythological figure, never invented. The NAME ONLY, at most four words ("Arjuna", "Ramakrishna", "Odysseus") — no descriptions, no titles, no "as witnessed by".
 - moment: the specific moment from their story that mirrors the pattern, concrete.
 - mirror: what the person just did in this exchange that this moment mirrors (private; for the storyteller).
 - atmosphere: the light quality in a few words.
@@ -1805,9 +1814,10 @@ Avoid repeating a figure or tradition already used for this pattern.`;
 async function _imageFromStory(c) {
   const style = _TRAD_STYLE[c.tradition] || _TRAD_STYLE['Alchemical'];
   const scene = (await _llm('claude-haiku-4-5',
-    'From this story, describe in ONE sentence (max 40 words) the single most visual moment as a painter would see it: who is present, where, what objects, what light. Concrete nouns only. No names of the reader. No metaphors. No text or lettering in the scene.',
+    'From this story, describe in ONE sentence (max 40 words) the single most visual moment as a painter would see it: who is present, where, what objects, what light. Concrete nouns only. No names of the reader. No metaphors. No text or lettering in the scene. Every person is fully clothed in robes or traditional dress; deities are shown by their iconography (halo, several arms, mount, ornaments), never by bare skin. Nothing sexual or violent.',
     c.story, 120)) || `${c.figure} at ${c.moment}`;
-  const prompt = `${style} ${String(scene).trim().replace(/\s+/g, ' ')} The light is ${_ATMOS[c.territory] || 'dawn'}: ${c.atmosphere}, with a restrained accent of ${_TERR_COLOR[c.territory]}. Portrait collectible card illustration, full bleed, no border, no text, no lettering, no signature.`;
+  const safeScene = String(scene).replace(/\b(nude|naked|bare[- ]chested|topless|breasts?|nipples?|erotic|sensual|blood|gore|corpse)\b/gi, '').replace(/\s+/g, ' ').trim();
+  const prompt = `Hand-painted flat illustration, not a photograph, not a 3D render, not a sculpture. ${style} ${safeScene} All figures fully clothed and modest. The light is ${_ATMOS[c.territory] || 'dawn'}: ${c.atmosphere}, with a restrained accent of ${_TERR_COLOR[c.territory]}. Portrait collectible card illustration, full bleed, no border, no text, no lettering, no signature.`;
   const base = process.env.CARD_IMAGE_BASE || 'https://image.pollinations.ai/prompt/';
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1840,7 +1850,7 @@ async function buildCard(userId, sid) {
     t.tradition = 'Alchemical';
   }
   const card = {
-    pattern: _normSym(s.pattern_symbol), tradition: t.tradition || 'Alchemical', figure: t.figure || 'Mercurius',
+    pattern: _normSym(s.pattern_symbol), tradition: t.tradition || 'Alchemical', figure: _cleanFigure(t.figure) || 'Mercurius',
     moment: t.moment || 'the moment the sealed vessel is first opened', mirror: t.mirror || 'the person recognized what they had been describing as their own',
     atmosphere: t.atmosphere || 'a pale, clearing light', personal: t.pattern_personal || `${_titleCase(s.pattern_symbol)} kept returning, each time a little nearer.`,
     territory: terr
