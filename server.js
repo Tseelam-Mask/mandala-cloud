@@ -121,6 +121,7 @@ async function initDB() {
       mirror TEXT NOT NULL,
       story TEXT NOT NULL,
       image_svg TEXT,
+      image_data TEXT,
       image_pending BOOLEAN DEFAULT FALSE,
       image_failed BOOLEAN DEFAULT FALSE,
       style TEXT NOT NULL,
@@ -159,6 +160,7 @@ async function initDB() {
       abandoned BOOLEAN DEFAULT FALSE,
       open_payload JSONB
     );
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_data TEXT;
     CREATE INDEX IF NOT EXISTS collection_cards_user_territory ON collection_cards (user_id, territory, earned_at DESC);
     CREATE INDEX IF NOT EXISTS card_sessions_user ON card_sessions (user_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS feedback (
@@ -1642,12 +1644,14 @@ For each entry produce:
 - "word": a single word or very short phrase (max 5 words) lifted from or sharply true to that entry — the one carrying the most unresolved weight. Specific, like a fragment of something larger. If an entry appears twice, use different words.
 - "essence": two to four sentences that carry the living core of the entry, in the entry's own voice (keep the first person where it is there). Nothing invented.
 - "unfinished_line": one quiet sentence that names what the entry approached but did not complete. It does not interpret.
+Also "pattern_name": a short name (two to four words) for this specific pattern as it lives in THIS person's entries — concrete, drawn from what actually recurs, e.g. "The Locked Door" or "The Rubber Snake". It must not be an archetype or psychology term (never Shadow, Anima, Animus, Self, Persona, Hero, Mother, Trickster, Child) and must not be a bare common noun.
 Also "tradition": the cultural tradition whose lore genuinely carries this image, chosen only from: ${_TRADITIONS.join(', ')}. If nothing connects honestly, "Alchemical".
-Format: {"tradition":"","entries":[{"word":"","essence":"","unfinished_line":""},{...},{...}]}`;
+Format: {"pattern_name":"","tradition":"","entries":[{"word":"","essence":"","unfinished_line":""},{...},{...}]}`;
   const out = _json(await _llm('claude-haiku-4-5', sys, `Recurring image: "${pat.key}" (appears in ${pat.count} entries)\n\n${list}`, 1400));
   if (!out || !Array.isArray(out.entries) || out.entries.length < 3) return null;
   const v = {
     pattern: pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
+    pattern_name: _cleanName(out.pattern_name),
     tradition: _TRADITIONS.includes(out.tradition) ? out.tradition : 'Alchemical',
     unfinished_entries: chosen.map((e, i) => ({ entry_id: e.entryId, word: String(out.entries[i].word || '').trim(), essence: String(out.entries[i].essence || '').trim(), unfinished_line: String(out.entries[i].unfinished_line || '').trim() }))
   };
@@ -1656,9 +1660,15 @@ Format: {"tradition":"","entries":[{"word":"","essence":"","unfinished_line":""}
   return v;
 }
 
+const _ARCH_WORDS = /^(the )?(shadow|anima|animus|self|persona|hero|mother|father|trickster|child|wise (old )?(man|woman)|great mother|sage|rebel|magician)$/i;
+function _cleanName(n) {
+  n = String(n || '').replace(/["“”.]/g, '').trim();
+  if (!n || n.length > 40 || _ARCH_WORDS.test(n)) return '';
+  return _titleCase(n);
+}
 function _sessionPublic(r) {
   return {
-    session_id: r.id, pattern: r.pattern_symbol, count: r.pattern_count, question: r.question, exchange: r.exchange || [],
+    session_id: r.id, pattern: r.pattern_symbol, pattern_name: (r.open_payload && r.open_payload.pattern_name) || '', count: r.pattern_count, question: r.question, exchange: r.exchange || [],
     words: [r.entry_word_one, r.entry_word_two, r.entry_word_three],
     selected: { entry_id: r.selected_entry_id, word: r.selected_word, essence: r.entry_essence, unfinished_line: r.unfinished_line },
     tradition: (r.open_payload && r.open_payload.tradition) || 'Alchemical',
@@ -1748,7 +1758,7 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
     const message = String((req.body && req.body.message) || '').trim().slice(0, 2000);
     if (!sid || !message) return res.status(400).json({ error: 'session_id and message required' });
     const s = (await db.query(`SELECT * FROM card_sessions WHERE id=$1 AND user_id=$2`, [sid, req.userId])).rows[0];
-    if (!s || s.completed || s.abandoned) return res.status(409).json({ error: 'session is closed' });
+    if (!s || s.abandoned || (s.completed && !s.card_id)) return res.status(409).json({ error: 'session is closed' });
     const ex = (s.exchange || []).concat([{ role: 'user', content: message }]);
     const turns = ex.filter(m => m.role === 'user').length;
     const ending = ex.length + 1 >= 12 && !s.recognition_turn;   // twelve messages without recognition: close honestly
@@ -1759,14 +1769,14 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
     reply = (reply && reply.trim()) || 'Stay with that a moment. I am listening.';
     ex.push({ role: 'assistant', content: reply });
     let recognition = 'not yet', recTurn = 0, signal = '';
-    if (!ending && turns >= 2) {
+    if (!ending && turns >= 2 && !s.recognition_turn) {
       const tr = `GUIDE'S QUESTION: ${s.question}\n` + ex.map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
       const v = await _llm('claude-haiku-4-5', _JUDGE_SYSTEM, tr, 8);
       if (v && /^\s*yes/i.test(v)) { recognition = 'yes'; recTurn = turns; signal = message; }
     }
     await db.query(
       `UPDATE card_sessions SET exchange=$2, recognition_turn=COALESCE(NULLIF($3,0), recognition_turn), recognition_signal=CASE WHEN $3>0 THEN $4 ELSE recognition_signal END,
-              completed=$5 WHERE id=$1`, [sid, JSON.stringify(ex), recTurn, signal, ending]);
+              completed=(completed OR $5) WHERE id=$1`, [sid, JSON.stringify(ex), recTurn, signal, ending]);
     if (recognition === 'yes') {
       _cardGen.set(sid, buildCard(req.userId, sid).catch(e => { console.error('buildCard', e); return null; }));
       return res.json({ success: true, reply, recognition: 'yes', card_generating: true });
@@ -1790,22 +1800,28 @@ async function _tradition(ctx, forceAlch) {
 Avoid repeating a figure or tradition already used for this pattern.`;
   return _json(await _llm('claude-haiku-4-5', sys, ctx, 500));
 }
-async function _svgImage(c) {
+// The image is rendered from the story itself: one small Haiku call picks the single most visual moment,
+// then a free external image service (no key, no Claude tokens) paints it. Stored as a small JPEG data URL.
+async function _imageFromStory(c) {
   const style = _TRAD_STYLE[c.tradition] || _TRAD_STYLE['Alchemical'];
-  const sys = `You are an illustrator producing one SVG image for a card. Output ONLY a single <svg> element, viewBox="0 0 300 280". Use only paths, shapes, groups, gradients and transforms. No text, no <image>, no scripts, no external references, no filters that fetch anything. Keep it under 9000 characters. It should read as a flat, stylised, hand-made image in the stated style — a single symbolic scene, strong composition, no photography.`;
-  const user = `STYLE: ${style}\nCONTENT: The figure is ${c.figure}. The scene is ${c.moment}. The symbolic element present is ${c.pattern}.\nATMOSPHERE: The light quality is ${_ATMOS[c.territory] || 'dawn'} (${c.atmosphere}). Accent color: ${_TERR_COLOR[c.territory]}.`;
-  const out = await _llm('claude-sonnet-4-6', sys, user, 5000, 0.8);
-  return _cleanSvg(out);
-}
-function _cleanSvg(s) {
-  if (!s) return null;
-  const m = String(s).match(/<svg[\s\S]*<\/svg>/i);
-  if (!m) return null;
-  let v = m[0];
-  if (v.length > 40000) return null;
-  if (/<script|<foreignObject|<image|<iframe|<use|<style|<a\s|\son\w+\s*=|javascript:|https?:|data:|@import/i.test(v)) return null;  // moderation: anything that could fetch or run
-  v = v.replace(/<svg([^>]*)>/i, (all, a) => '<svg' + a.replace(/\s(width|height|preserveAspectRatio)="[^"]*"/gi, '') + ' width="100%" height="100%" preserveAspectRatio="xMidYMid slice">');
-  return v;
+  const scene = (await _llm('claude-haiku-4-5',
+    'From this story, describe in ONE sentence (max 40 words) the single most visual moment as a painter would see it: who is present, where, what objects, what light. Concrete nouns only. No names of the reader. No metaphors. No text or lettering in the scene.',
+    c.story, 120)) || `${c.figure} at ${c.moment}`;
+  const prompt = `${style} ${String(scene).trim().replace(/\s+/g, ' ')} The light is ${_ATMOS[c.territory] || 'dawn'}: ${c.atmosphere}, with a restrained accent of ${_TERR_COLOR[c.territory]}. Portrait collectible card illustration, full bleed, no border, no text, no lettering, no signature.`;
+  const base = process.env.CARD_IMAGE_BASE || 'https://image.pollinations.ai/prompt/';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 90000);
+      const url = base + encodeURIComponent(prompt.slice(0, 1400)) + `?width=448&height=640&model=flux&nologo=true&safe=true&seed=${Math.floor(Math.random() * 1e6)}` + (process.env.POLLINATIONS_TOKEN ? '&token=' + encodeURIComponent(process.env.POLLINATIONS_TOKEN) : '');
+      const r = await fetch(url, { signal: ctl.signal }); clearTimeout(to);
+      const ct = r.headers.get('content-type') || '';
+      if (!r.ok || !/^image\//.test(ct)) throw new Error('image service ' + r.status + ' ' + ct);
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length < 4000 || buf.length > 1800000) throw new Error('image size ' + buf.length);
+      return `data:${ct.split(';')[0]};base64,${buf.toString('base64')}`;
+    } catch (e) { console.error('card image attempt', attempt, e.message); }
+  }
+  return null;
 }
 
 async function buildCard(userId, sid) {
@@ -1840,7 +1856,7 @@ async function buildCard(userId, sid) {
     _llm('claude-sonnet-4-6', lineSys, `The person's words at the turn of recognition: "${s.recognition_signal}"\nThe full exchange:\n${ex}`, 90, 0.8)
   ]);
   const arrival = (lineRaw && lineRaw.trim().replace(/^["“”]+|["“”]+$/g, '')) || 'This arrived when you stopped describing it and recognized it as yours.';
-  const name = _titleCase(s.pattern_symbol);
+  const name = (s.open_payload && s.open_payload.pattern_name) || _titleCase(s.pattern_symbol);
   const ins = await db.query(
     `INSERT INTO collection_cards (user_id, pattern_symbol, pattern_key, pattern_personal, tradition, figure, historical_moment, mirror, story, image_pending,
         style, atmosphere, territory, territory_color, entry_id, entry_essence, arrival_line, session_id, card_name, card_date)
@@ -1850,15 +1866,15 @@ async function buildCard(userId, sid) {
   const row = ins.rows[0];
   await db.query(`UPDATE card_sessions SET card_id=$2, card_arrived_at=NOW(), completed=TRUE WHERE id=$1`, [sid, row.id]);
   // the image takes its time; the card does not wait for it
-  _svgImage({ ...card, pattern: s.pattern_symbol }).then(async svg => {
-    await db.query(`UPDATE collection_cards SET image_svg=$2, image_failed=$3, image_pending=FALSE WHERE id=$1`, [row.id, svg, !svg]);
+  _imageFromStory({ ...card, story }).then(async img => {
+    await db.query(`UPDATE collection_cards SET image_data=$2, image_failed=$3, image_pending=FALSE WHERE id=$1`, [row.id, img, !img]);
   }).catch(async e => { console.error('card image', e.message); await db.query(`UPDATE collection_cards SET image_failed=TRUE, image_pending=FALSE WHERE id=$1`, [row.id]); });
   return _cardRow(row);
 }
 function _cardRow(r) {
   return {
     id: r.id, pattern: r.pattern_symbol, pattern_personal: r.pattern_personal, tradition: r.tradition, figure: r.figure, story: r.story,
-    image_svg: r.image_svg || null, image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
+    image: r.image_data || null, image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
     territory: r.territory, territory_color: r.territory_color, entry_essence: r.entry_essence, arrival_line: r.arrival_line,
     earned_at: r.earned_at, card_name: r.card_name, card_date: r.card_date
   };
@@ -1896,7 +1912,7 @@ app.post('/api/cards/:id/view', authMiddleware, async (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post('/api/cards/:id/flag-image', authMiddleware, async (req, res) => {
-  try { await db.query(`UPDATE collection_cards SET image_svg=NULL, image_failed=TRUE, image_pending=FALSE WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
+  try { await db.query(`UPDATE collection_cards SET image_data=NULL, image_failed=TRUE, image_pending=FALSE WHERE id=$1 AND user_id=$2`, [parseInt(req.params.id, 10) || 0, req.userId]); res.json({ success: true }); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
