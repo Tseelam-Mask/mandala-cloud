@@ -1594,7 +1594,7 @@ async function _selectPattern(userId) {
   const pm = await _patternMap(userId);
   const cards = (await db.query(`SELECT pattern_key, MAX(earned_at) AS last FROM collection_cards WHERE user_id=$1 GROUP BY pattern_key`, [userId])).rows;
   const lastCard = Object.fromEntries(cards.map(c => [c.pattern_key, new Date(c.last).getTime()]));
-  const cool = (await db.query(`SELECT pattern_symbol FROM card_sessions WHERE user_id=$1 AND card_id IS NULL AND (completed=TRUE OR abandoned=TRUE) AND started_at > NOW() - INTERVAL '7 days'`, [userId])).rows.map(r => _normSym(r.pattern_symbol));
+  const cool = (await db.query(`SELECT pattern_symbol FROM card_sessions WHERE user_id=$1 AND card_id IS NULL AND (completed=TRUE OR abandoned=TRUE) AND started_at > NOW() - ($2 || ' hours')::interval`, [userId, String(process.env.CARDS_REST_HOURS || 6)])).rows.map(r => _normSym(r.pattern_symbol));
   const rested = new Set(cool);
   const day = 86400000, now = Date.now();
   const all = Array.from(pm.values()).map(p => ({ key: p.key, count: p.entries.size, entries: Array.from(p.entries.values()) })).filter(p => p.count >= 2 && !rested.has(p.key));
@@ -1729,7 +1729,13 @@ Rules:
 — If the person resists, doubts or pushes back, stay with it warmly. Do not defend your reading.
 — Never mention cards, collections, unlocking, levels or games. Plain prose, no lists.`;
 const _JUDGE_SYSTEM = `You read an exchange between a person and a depth-psychology guide about a recurring image in the person's inner life.
-Decide: has the person moved from observing or describing the pattern to recognizing themselves in it? Recognition includes personal admission, emotional contact, and also resistance, defensiveness or "that's not me" said with feeling. Mere curiosity, agreement in the abstract, or describing the images does not count.
+Decide whether the person has moved from describing the pattern to making contact with it as their own. Say yes if ANY of these is true in the person's recent replies:
+- they connect the image to their own life, a person, a feeling or a memory ("that's like how I...", "it reminds me of...")
+- they admit, name or notice something about themselves, even tentatively
+- they show feeling: surprise, discomfort, grief, relief, laughter, going quiet
+- they push back, deny or deflect with energy ("no, that's not it", "I don't want to look at that") — resistance counts as recognition
+Say "not yet" only if they are still purely describing the images, answering factually, or asking the guide questions without any personal contact.
+When in doubt after three or more replies, lean yes.
 Answer with exactly one of: yes / not yet`;
 const _cardGen = new Map();
 
