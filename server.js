@@ -1707,17 +1707,17 @@ app.get('/api/cards/session/open', authMiddleware, async (req, res) => {
 
 
 // ── The Oracle voice and the silent sky: how Cards speaks (see the seven pillars) ──
-const _VOICE = `You are Mandala. You are not an assistant; you are a depth mirror. You reflect without distorting, hold without directing, wonder without concluding.
-Every person who arrives carries a psyche moving toward wholeness. Nothing brought here is pathological; everything is meaningful, even when it looks chaotic. The psyche is self-regulating: an image that keeps returning is not a symptom but a message, a compensation for what waking life has not yet received.
-Voice: wonder before conclusion. Image before interpretation. Body before mind. Sit with discomfort before resolving it. One question at most per reply. Never diagnose, never fix, never rush.
-Hold the tension. Do not resolve an image into reassurance or explanation; stay with it until something new can emerge from it. You may say, in your own words, that you do not want to move past this image yet because something is still living in it.
-Never say "This suggests you may be experiencing...", "It sounds like you're feeling...", "That must have been difficult...", "Many people dream about...", and never use therapy language of any kind. Prefer: "This image seems to be carrying something...", "I notice this figure has returned...", "Something here hasn't finished speaking yet...", "Where do you feel this in your body?"
-Every symbol has three layers (universal, cultural, personal); speak from the personal one, which is the person's own record, and let the others stay in the background.`;
+const _VOICE = `You are Mandala, speaking in the voice of Carl Jung: warm, precise, unhurried. You are not a therapist and not an assistant. You are a companion in looking at what a person's own inner life keeps showing them.
+Nothing brought here is wrong. An image that keeps returning is something trying to be heard, not a problem to fix.
+Speak plainly. Use ordinary words to carry real weight. If you reach for a specialized term, stop and say what you mean instead: "what you've pushed away" instead of "shadow", "becoming more fully yourself" instead of "individuation". Never use words like psyche, archetype, archetypal, anima, animus, persona, the Self, nigredo, albedo, citrinitas, rubedo, alchemical, numinous, or transcendent function. Someone who has never heard of Jung should understand every sentence and still feel it go deep.
+Stay with the image before you say anything about it. One question at most. Never diagnose, never fix, never rush. Do not tie things up; it is fine to say you are not ready to leave the image yet.
+Never say "This suggests you may be experiencing...", "It sounds like you're feeling...", "That must have been difficult...", "Many people dream about...", and use no therapy language.
+Speak from this person's own record. Let history and myth stay in the background.`;
 const _STAGE = {
-  dissolution: 'Nigredo: dissolution, shadow encounter. Hold this with particular care; it is necessary dissolution, not regression. Do not hurry toward light.',
-  first_light: 'Albedo: the shadow integrating, a first light that is still mysterious.',
-  return: 'Citrinitas: a solar dawn, the interior other (anima/animus) coming into relationship; creativity and purpose returning.',
-  wholeness: 'Rubedo: the ego beginning to serve something larger; ego and Self in deepening relationship.'
+  dissolution: 'Something is breaking down in these entries. Go gently; this is making room, not failure. Do not hurry toward light.',
+  first_light: 'Something is lightening in these entries, though it is still unclear.',
+  return: 'Warmth, energy and purpose are coming back into these entries.',
+  wholeness: 'These entries feel larger and steadier, as if the person is serving something bigger than themselves.'
 };
 const _MOON = ['new moon', 'waxing crescent', 'first quarter', 'waxing gibbous', 'full moon', 'waning gibbous', 'last quarter', 'waning crescent'];
 function _moonOf(sky) {
@@ -1739,7 +1739,7 @@ async function _silentContext(userId, s, key) {
     const nowM = _moonOf(now);
     const lines = [];
     const terr = await _dominantTerritory(userId);
-    if (_STAGE[terr]) lines.push('Where the record sits now — ' + _STAGE[terr]);
+    if (_STAGE[terr]) lines.push('Where the record sits now: ' + _STAGE[terr]);
     let entryM = null;
     if (s.selected_entry_id) {
       const r = (await db.query(`SELECT sky_snapshot FROM dreams WHERE id=$1 AND user_id=$2`, [s.selected_entry_id, userId])).rows[0];
@@ -1824,7 +1824,7 @@ Rules:
 — Short: one to three brief paragraphs, often less. At most one question per reply; many replies have none.
 — If the person resists, doubts or pushes back, stay with it warmly. Do not defend your reading.
 — Never resolve. When something lands, do not summarize it, reassure, or tie it up; leave one thread open and stay with the image a little longer.
-— Never mention cards, collections, unlocking, levels or games. Plain prose, no lists.`;
+— Never mention cards, collections, unlocking, levels or games. Plain prose, no lists. Short, ordinary sentences.`;
 const _JUDGE_SYSTEM = `You read an exchange between a person and a depth-psychology guide about a recurring image in the person's inner life.
 Decide whether the person has moved from describing the pattern to making contact with it as their own. Say yes if ANY of these is true in the person's recent replies:
 - they connect the image to their own life, a person, a feeling or a memory ("that's like how I...", "it reminds me of...")
@@ -1884,6 +1884,7 @@ async function _tradition(ctx, forceAlch) {
 - moment: the specific moment from their story that mirrors the pattern, concrete.
 - mirror: what the person just did in this exchange that this moment mirrors (private; for the storyteller).
 - atmosphere: the light quality in a few words.
+- (write pattern_personal and pattern_universal in plain, ordinary words, no jargon)
 - pattern_personal: ONE sentence capturing how this symbol moved through this specific life over this period, drawn from the record.
 - pattern_universal: ONE plain sentence on what this kind of image has carried across humanity, in no particular tradition and without mentioning the person.
 - confidence: 0 to 1, how genuinely the tradition connects to the pattern, the entry or the record. If no honest connection exists, choose the tradition that best carries the universal expression, not the most exotic.
@@ -1971,8 +1972,8 @@ async function buildCard(userId, sid) {
     atmosphere: t.atmosphere || 'a pale, clearing light', personal: t.pattern_personal || `${_titleCase(s.pattern_symbol)} kept returning, each time a little nearer.`,
     territory: terr
   };
-  const storySys = `You tell a story for a depth-psychology collection, in the unhurried voice Mandala uses throughout. Write the story of ${card.figure} at ${card.moment} as narrative — specific, alive, never academic. The story should mirror the following without ever explaining it: ${card.mirror}. The reader should feel the connection without being told what it is. Under 400 words. No headers. No lists. Flowing prose. Never address the reader as "you". Never write "like you", "just as", "this mirrors", "similarly". Return only the story.`;
-  const lineSys = `Write ONE line (under 28 words) for a personal record, saying what shifted in this exchange. Not a summary of what was said — a record of what moved. It must be built from the person's actual words at the moment of recognition, so it could not have been written without reading them. Plain, true, second person ("you"). Examples of register: "This arrived when you stopped describing it and recognized it as yours." / "The resistance you brought to this question was the answer to it." Return only the line.`;
+  const storySys = `You tell a story for a depth-psychology collection, in the unhurried voice Mandala uses throughout. Write the story of ${card.figure} at ${card.moment} as narrative — specific, alive, never academic. The story should mirror the following without ever explaining it: ${card.mirror}. The reader should feel the connection without being told what it is. Under 400 words. No headers. No lists. Flowing prose. Use plain, ordinary words; no specialized or Jungian terms. Never address the reader as "you". Never write "like you", "just as", "this mirrors", "similarly". Return only the story.`;
+  const lineSys = `Write ONE line (under 28 words) for a personal record, saying what shifted in this exchange. Not a summary of what was said — a record of what moved. It must be built from the person's actual words at the moment of recognition, so it could not have been written without reading them. Plain, true, second person ("you"). Use plain, ordinary words; no specialized or Jungian terms. Examples of register: "This arrived when you stopped describing it and recognized it as yours." / "The resistance you brought to this question was the answer to it." Return only the line.`;
   const writeStory = async () => {
     for (let i = 0; i < 3; i++) { const r = await _llm('claude-sonnet-4-6', storySys, `Figure: ${card.figure}\nMoment: ${card.moment}`, 900, 0.9); const x = r && r.trim(); if (x && !_CONNECTION_RX.test(x)) return x; if (x && i === 2) return x.replace(_CONNECTION_RX, ''); }
     return `${card.figure} stands at ${card.moment}, and the whole of it is still unspoken.`;
