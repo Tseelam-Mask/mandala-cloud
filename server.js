@@ -122,6 +122,7 @@ async function initDB() {
       story TEXT NOT NULL,
       image_svg TEXT,
       image_data TEXT,
+      image_credit TEXT,
       image_pending BOOLEAN DEFAULT FALSE,
       image_failed BOOLEAN DEFAULT FALSE,
       style TEXT NOT NULL,
@@ -161,6 +162,7 @@ async function initDB() {
       open_payload JSONB
     );
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_data TEXT;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_credit TEXT;
     CREATE INDEX IF NOT EXISTS collection_cards_user_territory ON collection_cards (user_id, territory, earned_at DESC);
     CREATE INDEX IF NOT EXISTS card_sessions_user ON card_sessions (user_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS feedback (
@@ -1809,29 +1811,57 @@ async function _tradition(ctx, forceAlch) {
 Avoid repeating a figure or tradition already used for this pattern.`;
   return _json(await _llm('claude-haiku-4-5', sys, ctx, 500));
 }
-// The image is rendered from the story itself: one small Haiku call picks the single most visual moment,
-// then a free external image service (no key, no Claude tokens) paints it. Stored as a small JPEG data URL.
-async function _imageFromStory(c) {
-  const style = _TRAD_STYLE[c.tradition] || _TRAD_STYLE['Alchemical'];
-  const scene = (await _llm('claude-haiku-4-5',
-    'From this story, describe in ONE sentence (max 40 words) the single most visual moment as a painter would see it: who is present, where, what objects, what light. Concrete nouns only. No names of the reader. No metaphors. No text or lettering in the scene. Every person is fully clothed in robes or traditional dress; deities are shown by their iconography (halo, several arms, mount, ornaments), never by bare skin. Nothing sexual or violent.',
-    c.story, 120)) || `${c.figure} at ${c.moment}`;
-  const safeScene = String(scene).replace(/\b(nude|naked|bare[- ]chested|topless|breasts?|nipples?|erotic|sensual|blood|gore|corpse)\b/gi, '').replace(/\s+/g, ' ').trim();
-  const prompt = `Hand-painted flat illustration, not a photograph, not a 3D render, not a sculpture. ${style} ${safeScene} All figures fully clothed and modest. The light is ${_ATMOS[c.territory] || 'dawn'}: ${c.atmosphere}, with a restrained accent of ${_TERR_COLOR[c.territory]}. Portrait collectible card illustration, full bleed, no border, no text, no lettering, no signature.`;
-  const base = process.env.CARD_IMAGE_BASE || 'https://image.pollinations.ai/prompt/';
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 90000);
-      const url = base + encodeURIComponent(prompt.slice(0, 1400)) + `?width=448&height=640&model=flux&nologo=true&safe=true&seed=${Math.floor(Math.random() * 1e6)}` + (process.env.POLLINATIONS_TOKEN ? '&token=' + encodeURIComponent(process.env.POLLINATIONS_TOKEN) : '');
-      const r = await fetch(url, { signal: ctl.signal }); clearTimeout(to);
-      const ct = r.headers.get('content-type') || '';
-      if (!r.ok || !/^image\//.test(ct)) throw new Error('image service ' + r.status + ' ' + ct);
-      const buf = Buffer.from(await r.arrayBuffer());
-      if (buf.length < 4000 || buf.length > 1800000) throw new Error('image size ' + buf.length);
-      return `data:${ct.split(';')[0]};base64,${buf.toString('base64')}`;
-    } catch (e) { console.error('card image attempt', attempt, e.message); }
-  }
-  return null;
+// The card's picture is a real artwork: a public-domain painting, print or manuscript page from the Met or the
+// Art Institute of Chicago, chosen to fit the story. Two small Haiku calls (search terms, then a pick); nothing is generated.
+const _2D = /paint|print|drawing|illustrat|manuscript|miniature|folio|album|scroll|leaf|woodcut|engraving|etching|watercolor|pastel|lithograph|tapestry|relief|fresco|icon|panel|plate/i;
+const _NOPE = /coin|medal|jewel|armor|sword|dagger|helmet|textile fragment|button|ring|bead|pin\b/i;
+async function _getJson(url, ms) {
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), ms || 15000);
+  try { const r = await fetch(url, { signal: ctl.signal, headers: { 'User-Agent': 'MandalaCards/1.0 (personal journal app)' } }); if (!r.ok) throw new Error('http ' + r.status); return await r.json(); }
+  finally { clearTimeout(to); }
+}
+async function _metCandidates(q) {
+  try {
+    const s = await _getJson('https://collectionapi.metmuseum.org/public/collection/v1/search?hasImages=true&isPublicDomain=true&q=' + encodeURIComponent(q));
+    const ids = (s.objectIDs || []).slice(0, 8);
+    const objs = await Promise.all(ids.map(id => _getJson('https://collectionapi.metmuseum.org/public/collection/v1/objects/' + id).catch(() => null)));
+    return objs.filter(o => o && o.isPublicDomain && o.primaryImageSmall && _2D.test((o.classification || '') + ' ' + (o.objectName || '') + ' ' + (o.medium || '')) && !_NOPE.test(o.objectName || ''))
+      .map(o => ({ src: 'The Metropolitan Museum of Art', title: o.title || o.objectName, who: o.artistDisplayName || o.culture || '', date: o.objectDate || '', img: o.primaryImageSmall }));
+  } catch (e) { console.error('met search', e.message); return []; }
+}
+async function _aicCandidates(q) {
+  try {
+    const s = await _getJson('https://api.artic.edu/api/v1/artworks/search?limit=8&query[term][is_public_domain]=true&fields=id,title,artist_display,date_display,image_id,classification_title,artwork_type_title&q=' + encodeURIComponent(q));
+    return (s.data || []).filter(o => o.image_id && _2D.test((o.classification_title || '') + ' ' + (o.artwork_type_title || '')))
+      .map(o => ({ src: 'Art Institute of Chicago', title: o.title, who: String(o.artist_display || '').split('\n')[0], date: o.date_display || '', img: `https://www.artic.edu/iiif/2/${o.image_id}/full/600,/0/default.jpg` }));
+  } catch (e) { console.error('aic search', e.message); return []; }
+}
+async function _paintingFor(c) {
+  const p = _json(await _llm('claude-haiku-4-5',
+    'You help find a real artwork in museum collections (Metropolitan Museum, Art Institute of Chicago) to illustrate a story. Return JSON only: {"queries":["","",""]} — three SHORT search phrases (1-4 words each), most specific first, using the names, places, epics or subjects museums would catalogue (e.g. "Arjuna Krishna", "Mahabharata", "Kurukshetra battle"). No adjectives, no abstract words.',
+    `Figure: ${c.figure}\nTradition: ${c.tradition}\nMoment: ${c.moment}\nStory opening: ${String(c.story).slice(0, 420)}`, 120));
+  const queries = ((p && p.queries) || [c.figure, `${c.figure} ${c.tradition}`, c.tradition]).map(x => String(x).trim()).filter(Boolean).slice(0, 3);
+  const lists = await Promise.all(queries.flatMap(q => [_metCandidates(q), _aicCandidates(q)]));
+  const seen = new Set(); const cands = [];
+  for (const l of lists) for (const x of l) { if (!seen.has(x.img)) { seen.add(x.img); cands.push(x); } }
+  if (!cands.length) return null;
+  const pool = cands.slice(0, 14);
+  const pick = _json(await _llm('claude-haiku-4-5',
+    'Choose the one artwork that best illustrates this story: its figure, its setting, its mood. It must be modest (no nudity), not violent or gory, and show people or a scene rather than a bare object. If none is a good honest fit, answer -1. Return JSON only: {"pick": number}',
+    `Story figure: ${c.figure} (${c.tradition}). Moment: ${c.moment}\n\nArtworks:\n` + pool.map((x, i) => `${i}: ${x.title} — ${x.who} ${x.date} (${x.src})`).join('\n'), 40));
+  const i = pick && Number.isInteger(pick.pick) ? pick.pick : -1;
+  if (i < 0 || i >= pool.length) return null;
+  const w = pool[i];
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 40000);
+    const r = await fetch(w.img, { signal: ctl.signal, headers: { 'User-Agent': 'MandalaCards/1.0 (personal journal app)' } }); clearTimeout(to);
+    const ct = r.headers.get('content-type') || '';
+    if (!r.ok || !/^image\//.test(ct)) throw new Error('image ' + r.status + ' ' + ct);
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length < 4000 || buf.length > 2500000) throw new Error('image size ' + buf.length);
+    const credit = `${w.title}${w.who ? ' — ' + w.who : ''}${w.date ? ', ' + w.date : ''}. ${w.src}, public domain.`;
+    return { data: `data:${ct.split(';')[0]};base64,${buf.toString('base64')}`, credit };
+  } catch (e) { console.error('painting download', e.message); return null; }
 }
 
 async function buildCard(userId, sid) {
@@ -1876,15 +1906,15 @@ async function buildCard(userId, sid) {
   const row = ins.rows[0];
   await db.query(`UPDATE card_sessions SET card_id=$2, card_arrived_at=NOW(), completed=TRUE WHERE id=$1`, [sid, row.id]);
   // the image takes its time; the card does not wait for it
-  _imageFromStory({ ...card, story }).then(async img => {
-    await db.query(`UPDATE collection_cards SET image_data=$2, image_failed=$3, image_pending=FALSE WHERE id=$1`, [row.id, img, !img]);
-  }).catch(async e => { console.error('card image', e.message); await db.query(`UPDATE collection_cards SET image_failed=TRUE, image_pending=FALSE WHERE id=$1`, [row.id]); });
+  _paintingFor({ ...card, story }).then(async pic => {
+    await db.query(`UPDATE collection_cards SET image_data=$2, image_credit=$3, image_failed=$4, image_pending=FALSE WHERE id=$1`, [row.id, pic && pic.data, pic && pic.credit, !pic]);
+  }).catch(async e => { console.error('card painting', e.message); await db.query(`UPDATE collection_cards SET image_failed=TRUE, image_pending=FALSE WHERE id=$1`, [row.id]); });
   return _cardRow(row);
 }
 function _cardRow(r) {
   return {
     id: r.id, pattern: r.pattern_symbol, pattern_personal: r.pattern_personal, tradition: r.tradition, figure: r.figure, story: r.story,
-    image: r.image_data || null, image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
+    image: r.image_data || null, image_credit: r.image_credit || '', image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
     territory: r.territory, territory_color: r.territory_color, entry_essence: r.entry_essence, arrival_line: r.arrival_line,
     earned_at: r.earned_at, card_name: r.card_name, card_date: r.card_date
   };
