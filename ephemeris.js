@@ -476,4 +476,4 @@ router.post('/transits', (req, res) => {
   }
 });
 
-module.exports = { router, buildOracleAstroContext, buildSkySnapshot };
+module.exports = { router, buildOracleAstroContext, buildSkySnapshot, detectTransits };

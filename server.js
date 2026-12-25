@@ -165,6 +165,8 @@ async function initDB() {
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_data TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_credit TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_flagged BOOLEAN DEFAULT FALSE;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS pattern_universal TEXT;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS sky JSONB;
     CREATE INDEX IF NOT EXISTS collection_cards_user_territory ON collection_cards (user_id, territory, earned_at DESC);
     CREATE INDEX IF NOT EXISTS card_sessions_user ON card_sessions (user_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS feedback (
@@ -1703,6 +1705,75 @@ app.get('/api/cards/session/open', authMiddleware, async (req, res) => {
   } catch (e) { console.error('cards open', e); res.status(500).json({ error: e.message }); }
 });
 
+
+// ── The Oracle voice and the silent sky: how Cards speaks (see the seven pillars) ──
+const _VOICE = `You are Mandala. You are not an assistant; you are a depth mirror. You reflect without distorting, hold without directing, wonder without concluding.
+Every person who arrives carries a psyche moving toward wholeness. Nothing brought here is pathological; everything is meaningful, even when it looks chaotic. The psyche is self-regulating: an image that keeps returning is not a symptom but a message, a compensation for what waking life has not yet received.
+Voice: wonder before conclusion. Image before interpretation. Body before mind. Sit with discomfort before resolving it. One question at most per reply. Never diagnose, never fix, never rush.
+Hold the tension. Do not resolve an image into reassurance or explanation; stay with it until something new can emerge from it. You may say, in your own words, that you do not want to move past this image yet because something is still living in it.
+Never say "This suggests you may be experiencing...", "It sounds like you're feeling...", "That must have been difficult...", "Many people dream about...", and never use therapy language of any kind. Prefer: "This image seems to be carrying something...", "I notice this figure has returned...", "Something here hasn't finished speaking yet...", "Where do you feel this in your body?"
+Every symbol has three layers (universal, cultural, personal); speak from the personal one, which is the person's own record, and let the others stay in the background.`;
+const _STAGE = {
+  dissolution: 'Nigredo: dissolution, shadow encounter. Hold this with particular care; it is necessary dissolution, not regression. Do not hurry toward light.',
+  first_light: 'Albedo: the shadow integrating, a first light that is still mysterious.',
+  return: 'Citrinitas: a solar dawn, the interior other (anima/animus) coming into relationship; creativity and purpose returning.',
+  wholeness: 'Rubedo: the ego beginning to serve something larger; ego and Self in deepening relationship.'
+};
+const _MOON = ['new moon', 'waxing crescent', 'first quarter', 'waxing gibbous', 'full moon', 'waning gibbous', 'last quarter', 'waning crescent'];
+function _moonOf(sky) {
+  try {
+    const p = sky && sky.planets; if (!p || !p.sun || !p.moon) return null;
+    const a = ((p.moon.longitude - p.sun.longitude) + 360) % 360;
+    return { phase: _MOON[Math.floor(((a + 22.5) % 360) / 45)], moon_sign: p.moon.sign || null, sun_sign: p.sun.sign || null };
+  } catch (e) { return null; }
+}
+const _skyCache = new Map();
+// Silent background only: it shapes which question is asked, never what is announced.
+async function _silentContext(userId, s, key) {
+  const ck = userId + ':' + (s.id || key) ;
+  const hit = _skyCache.get(ck); if (hit && Date.now() - hit.t < 30 * 60000) return hit.v;
+  const out = { block: '', record: null };
+  try {
+    const eph = require('./ephemeris');
+    const now = eph.buildSkySnapshot(new Date().toISOString());
+    const nowM = _moonOf(now);
+    const lines = [];
+    const terr = await _dominantTerritory(userId);
+    if (_STAGE[terr]) lines.push('Where the record sits now — ' + _STAGE[terr]);
+    let entryM = null;
+    if (s.selected_entry_id) {
+      const r = (await db.query(`SELECT sky_snapshot FROM dreams WHERE id=$1 AND user_id=$2`, [s.selected_entry_id, userId])).rows[0];
+      entryM = _moonOf(r && r.sky_snapshot);
+      if (entryM) lines.push(`The entry was written under a ${entryM.phase}, Moon in ${entryM.moon_sign}.`);
+    }
+    if (nowM) lines.push(`The sky today: ${nowM.phase}, Moon in ${nowM.moon_sign}, Sun in ${nowM.sun_sign}.`);
+    // does this image tend to arrive under a particular moon?
+    const idx = (await db.query(`SELECT DISTINCT entry_id, symbol FROM symbol_index WHERE user_id=$1`, [userId])).rows
+      .filter(r => _normSym(r.symbol).includes(_normSym(s.pattern_symbol))).map(r => r.entry_id);
+    if (idx.length >= 3) {
+      const sk = (await db.query(`SELECT sky_snapshot FROM dreams WHERE user_id=$1 AND id = ANY($2) AND sky_snapshot IS NOT NULL`, [userId, idx])).rows;
+      const ph = sk.map(r => _moonOf(r.sky_snapshot)).filter(Boolean).map(m => m.phase.replace(/^(waxing|waning) /, '').replace(/ moon$/, ''));
+      const tally = {}; ph.forEach(x => tally[x] = (tally[x] || 0) + 1);
+      const top = Object.entries(tally).sort((a, b) => b[1] - a[1])[0];
+      if (top && ph.length >= 3 && top[1] / ph.length >= 0.6) lines.push(`This image has tended to arrive under the ${top[0]} moon (${top[1]} of ${ph.length} entries).`);
+    }
+    let transit = null;
+    const nat = (await db.query(`SELECT natal_chart FROM users WHERE id=$1`, [userId])).rows[0];
+    const natal = nat && nat.natal_chart;
+    if (natal && natal.planets) {
+      const tr = eph.detectTransits(natal.planets, now.planets) || [];
+      if (tr.length) {
+        transit = `${tr[0].transitPlanet} ${tr[0].aspect || tr[0].aspectType} natal ${tr[0].natalPlanet}`;
+        lines.push(eph.buildOracleAstroContext(tr, now, natal));
+      }
+    }
+    out.record = { entry: entryM, arrival: nowM, transit };
+    out.block = lines.length ? `[SILENT BACKGROUND — never name a planet, sign, moon phase or transit unless the person does first. Let it shape which question you ask and how gently, nothing more. Do not mention that you hold it.]\n` + lines.join('\n') : '';
+  } catch (e) { console.error('silent context', e.message); }
+  _skyCache.set(ck, { t: Date.now(), v: out });
+  return out;
+}
+
 const _QUESTION_SYSTEM = `You are generating a single closing question for a depth psychology 
 session. The question must meet all of the following criteria:
 
@@ -1731,8 +1802,9 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
     const sel = ents[idx];
     await db.query(`UPDATE card_sessions SET abandoned=TRUE WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE`, [req.userId]);
     const dom = await _dominantTerritory(req.userId);
-    let q = await _llm('claude-sonnet-4-6', _QUESTION_SYSTEM,
-      `Pattern: ${v.pattern}, appears in ${v.count} entries.\nThe fragment the person chose: "${sel.word}"\nThe entry's living core: ${sel.essence}\nWhat was unfinished: ${sel.unfinished_line}\nTheir current territory: ${dom}`, 80, 0.9);
+    const sil = await _silentContext(req.userId, { selected_entry_id: sel.entry_id, pattern_symbol: v.pattern, key: 'q' + sel.entry_id });
+    let q = await _llm('claude-sonnet-4-6', _VOICE + '\n\n' + _QUESTION_SYSTEM,
+      (sil.block ? sil.block + '\n\n' : '') + `Pattern: ${v.pattern}, appears in ${v.count} entries.\nThe fragment the person chose: "${sel.word}"\nThe entry's living core: ${sel.essence}\nWhat was unfinished: ${sel.unfinished_line}\nTheir current territory: ${dom}`, 80, 0.9);
     q = q && q.trim().replace(/^["“”]+|["“”]+$/g, '').split('\n')[0].trim();
     if (!q || q.length < 8 || q.length > 200) q = `Where were you standing when "${sel.word}" first came?`;
     const r = await db.query(
@@ -1744,12 +1816,14 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
   } catch (e) { console.error('cards start', e); res.status(500).json({ error: e.message }); }
 });
 
-const _MANDALA_SYSTEM = `You are Mandala, speaking in the warm, unhurried voice of Carl Jung. You are in an exchange with one person about a single recurring image in their own record, anchored in one entry they chose.
+const _MANDALA_SYSTEM = _VOICE + `
+You are in an exchange with one person about a single recurring image in their own record, anchored in one entry they chose.
 Rules:
 — Speak only from what the record shows. Never invent details of a dream.
 — Observe before you interpret. Stay close to the image.
 — Short: one to three brief paragraphs, often less. At most one question per reply; many replies have none.
 — If the person resists, doubts or pushes back, stay with it warmly. Do not defend your reading.
+— Never resolve. When something lands, do not summarize it, reassure, or tie it up; leave one thread open and stay with the image a little longer.
 — Never mention cards, collections, unlocking, levels or games. Plain prose, no lists.`;
 const _JUDGE_SYSTEM = `You read an exchange between a person and a depth-psychology guide about a recurring image in the person's inner life.
 Decide whether the person has moved from describing the pattern to making contact with it as their own. Say yes if ANY of these is true in the person's recent replies:
@@ -1777,7 +1851,9 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
     const ending = ex.length + 1 >= 12 && !s.recognition_turn;   // twelve messages without recognition: close honestly
     const convo = [{ role: 'user', content: _sessionContext(s) + '\n\n(The exchange begins with your question to them.)' },
       { role: 'assistant', content: s.question }].concat(ex.slice(-14));
-    const sys = ending ? _MANDALA_SYSTEM + '\nThis is the last reply of the exchange. Offer a short closing reflection that holds what was said without forcing a conclusion.' : _MANDALA_SYSTEM;
+    const sil = await _silentContext(req.userId, s);
+    const base = _MANDALA_SYSTEM + (sil.block ? '\n\n' + sil.block : '');
+    const sys = ending ? base + '\nThis is the last reply of the exchange. Offer a short closing reflection that holds what was said without forcing a conclusion.' : base;
     let reply = await _llm('claude-sonnet-4-6', sys, convo, 450);
     reply = (reply && reply.trim()) || 'Stay with that a moment. I am listening.';
     ex.push({ role: 'assistant', content: reply });
@@ -1802,13 +1878,14 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
 const _CONNECTION_RX = /\b(like you|just as you|this mirrors|mirrors your|similarly|as you did|as you have|your own)\b/i;
 async function _tradition(ctx, forceAlch) {
   const sys = `You choose whose story carries this pattern, for a depth-psychology record. Return JSON only:
-{"tradition":"","figure":"","moment":"","mirror":"","atmosphere":"","pattern_personal":"","confidence":0.0}
+{"tradition":"","figure":"","moment":"","mirror":"","atmosphere":"","pattern_personal":"","pattern_universal":"","confidence":0.0}
 - tradition: one of ${_TRADITIONS.join(' | ')}${forceAlch ? ' — it MUST be "Alchemical"' : ''}.
 - figure: a real historical or well-attested mythological figure, never invented. The NAME ONLY, at most four words ("Arjuna", "Ramakrishna", "Odysseus") — no descriptions, no titles, no "as witnessed by".
 - moment: the specific moment from their story that mirrors the pattern, concrete.
 - mirror: what the person just did in this exchange that this moment mirrors (private; for the storyteller).
 - atmosphere: the light quality in a few words.
 - pattern_personal: ONE sentence capturing how this symbol moved through this specific life over this period, drawn from the record.
+- pattern_universal: ONE plain sentence on what this kind of image has carried across humanity, in no particular tradition and without mentioning the person.
 - confidence: 0 to 1, how genuinely the tradition connects to the pattern, the entry or the record. If no honest connection exists, choose the tradition that best carries the universal expression, not the most exotic.
 Avoid repeating a figure or tradition already used for this pattern.`;
   return _json(await _llm('claude-haiku-4-5', sys, ctx, 500));
@@ -1906,12 +1983,14 @@ async function buildCard(userId, sid) {
   ]);
   const arrival = (lineRaw && lineRaw.trim().replace(/^["“”]+|["“”]+$/g, '')) || 'This arrived when you stopped describing it and recognized it as yours.';
   const name = (s.open_payload && s.open_payload.pattern_name) || _titleCase(s.pattern_symbol);
+  const skyRec = (await _silentContext(userId, s)).record;   // logged silently, never shown
   const ins = await db.query(
     `INSERT INTO collection_cards (user_id, pattern_symbol, pattern_key, pattern_personal, tradition, figure, historical_moment, mirror, story, image_pending,
-        style, atmosphere, territory, territory_color, entry_id, entry_essence, arrival_line, session_id, card_name, card_date)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
+        style, atmosphere, territory, territory_color, entry_id, entry_essence, arrival_line, session_id, card_name, card_date, pattern_universal, sky)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING *`,
     [userId, s.pattern_symbol, card.pattern, card.personal, card.tradition, card.figure, card.moment, card.mirror, story,
-     _TRAD_STYLE[card.tradition] || _TRAD_STYLE['Alchemical'], card.atmosphere, card.territory, _TERR_COLOR[card.territory], s.selected_entry_id, s.entry_essence, arrival, sid, name, _monthYear()]);
+     _TRAD_STYLE[card.tradition] || _TRAD_STYLE['Alchemical'], card.atmosphere, card.territory, _TERR_COLOR[card.territory], s.selected_entry_id, s.entry_essence, arrival, sid, name, _monthYear(),
+     String(t.pattern_universal || '').trim().slice(0, 300) || null, skyRec ? JSON.stringify(skyRec) : null]);
   const row = ins.rows[0];
   await db.query(`UPDATE card_sessions SET card_id=$2, card_arrived_at=NOW(), completed=TRUE WHERE id=$1`, [sid, row.id]);
   // the image takes its time; the card does not wait for it
@@ -1922,7 +2001,7 @@ async function buildCard(userId, sid) {
 }
 function _cardRow(r) {
   return {
-    id: r.id, pattern: r.pattern_symbol, pattern_personal: r.pattern_personal, tradition: r.tradition, figure: r.figure, story: r.story,
+    id: r.id, pattern: r.pattern_symbol, pattern_personal: r.pattern_personal, pattern_universal: r.pattern_universal || '', tradition: r.tradition, figure: r.figure, story: r.story,
     image: r.image_data || null, image_credit: r.image_credit || '', image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
     territory: r.territory, territory_color: r.territory_color, entry_essence: r.entry_essence, arrival_line: r.arrival_line,
     earned_at: r.earned_at, card_name: r.card_name, card_date: r.card_date
