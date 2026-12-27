@@ -292,6 +292,9 @@ function authMiddleware(req, res, next) {
   }
 }
 
+// Railway sits behind a proxy: trust it so each user is limited by their own IP, not everyone sharing one
+app.set('trust proxy', 1);
+
 // ── Rate limiting ──────────────────────────────────────────────────────────────
 const authLimiter = rateLimit({ windowMs: 15*60*1000, max: 10 });
 const apiLimiter = rateLimit({ windowMs: 60*1000, max: 30 });
