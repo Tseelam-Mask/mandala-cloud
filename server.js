@@ -1662,8 +1662,15 @@ async function _selectUnfinished(userId) {
     const top = items.find(x => !cool.has(_headSym(x.symbol)));
     if (top) best.set(r.id, { entryId: r.id, date: r.created_at || r.date, n: top.score, symbol: top.symbol });
   }
-  const ranked = Array.from(best.values()).sort((a, b) => b.n - a.n);
-  if (!ranked.length) return null;
+  let ranked = Array.from(best.values()).sort((a, b) => b.n - a.n);
+  if (!ranked.length) {
+    // Entries that were never mapped: still, something in the longest recent ones is unfinished.
+    const raw = rows.filter(r => !done.has(r.id) && String((r.stages || {}).journal || '').trim().length >= 60)
+      .slice(0, 12).map(r => ({ entryId: r.id, date: r.created_at || r.date, n: Math.min(String(r.stages.journal).length / 200, 8), symbol: '' }))
+      .sort((a, b) => b.n - a.n);
+    if (raw.length < 2) return null;
+    return { kind: 'unfinished', key: 'unsaid', count: raw.length, entries: raw.slice(0, 3) };
+  }
   const top3 = ranked.slice(0, 3);
   const key = _headSym(top3[0].symbol);
   return { kind: 'unfinished', key, count: ranked.filter(e => _headSym(e.symbol) === key).length, entries: top3 };
@@ -1704,17 +1711,19 @@ For each entry produce:
 - "unfinished_line": one quiet sentence that names what the entry approached but did not complete${unf ? ', the deeper question it left unasked' : ''}. It does not interpret.
 Also "pattern_name": a short name (two to four words) for this specific pattern as it lives in THIS person's entries — concrete, drawn from what actually recurs, e.g. "The Locked Door" or "The Rubber Snake". It must not be an archetype or psychology term (never Shadow, Anima, Animus, Self, Persona, Hero, Mother, Trickster, Child) and must not be a bare common noun.
 Also "tradition": the cultural tradition whose lore genuinely carries this image, chosen only from: ${_TRADITIONS.join(', ')}. If nothing connects honestly, "Alchemical".
-Format: {"pattern_name":"","tradition":"","entries":[{"word":"","essence":"","unfinished_line":""},{...},{...}]}`;
+Also "symbol": one or two words naming the central image or thread (lowercase).
+Format: {"pattern_name":"","symbol":"","tradition":"","entries":[{"word":"","essence":"","unfinished_line":""},{...},{...}]}`;
   const out = _json(await _llm('claude-haiku-4-5', sys, `${unf ? 'The thread left unfinished' : 'Recurring image'}: "${pat.key}" (${unf ? 'avoided or unaddressed in' : 'appears in'} ${pat.count} ${pat.count === 1 ? 'entry' : 'entries'})\n\n${list}`, 1400));
   if (!out || !Array.isArray(out.entries) || out.entries.length < 3) return null;
   const v = {
-    kind: unf ? 'unfinished' : 'recurring', pattern: pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
+    kind: unf ? 'unfinished' : 'recurring', pattern: (unf && pat.key === 'unsaid' && _headSym(out.symbol).length >= 3) ? _headSym(out.symbol) : pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
     pattern_name: _cleanName(out.pattern_name),
     tradition: _TRADITIONS.includes(out.tradition) ? out.tradition : 'Alchemical',
     unfinished_entries: chosen.map((e, i) => ({ entry_id: e.entryId, word: String(out.entries[i].word || '').trim(), essence: String(out.entries[i].essence || '').trim(), unfinished_line: String(out.entries[i].unfinished_line || '').trim() }))
   };
   if (v.unfinished_entries.some(x => !x.word || !x.essence || !x.unfinished_line)) return null;
   _openCache.set(ck, { t: Date.now(), v });
+  _openCache.set(userId + ':' + v.pattern, { t: Date.now(), v });
   return v;
 }
 
@@ -1746,7 +1755,11 @@ app.get('/api/cards/session/open', authMiddleware, async (req, res) => {
     const order = (last && last.kind !== 'unfinished') ? [unf, rec] : [rec, unf];
     let v = null;
     for (const p of order) { if (!p) continue; v = await _openPayload(req.userId, p); if (v) break; }
-    if (!v) return res.json({ success: true, pattern: null });
+    if (!v) {
+      const c = (await db.query(`SELECT (SELECT COUNT(*) FROM dreams WHERE user_id=$1) AS entries, (SELECT COUNT(*) FROM symbol_index WHERE user_id=$1) AS idx`, [req.userId])).rows[0];
+      console.log('cards open: nothing to offer', JSON.stringify({ user: req.userId, entries: c.entries, symbol_rows: c.idx, recurring: !!rec, unfinished: !!unf }));
+      return res.json({ success: true, pattern: null });
+    }
     res.json({ success: true, ...v });
   } catch (e) { console.error('cards open', e); res.status(500).json({ error: e.message }); }
 });
