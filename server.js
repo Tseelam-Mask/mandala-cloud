@@ -1797,8 +1797,16 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
     const b = req.body || {};
     const pat = _normSym(b.pattern);
     const hit = _openCache.get(req.userId + ':' + pat);
-    const v = hit && hit.v;
-    if (!v) return res.status(409).json({ error: 'session offer expired' });
+    let v = hit && hit.v;
+    if (!v) {
+      // The server restarted or the offer aged out: rebuild it from what the client was showing.
+      const o = b.offer || {};
+      const es = Array.isArray(o.entries) ? o.entries.slice(0, 3).map(e => ({ entry_id: String(e.entry_id || ''), word: String(e.word || '').slice(0, 80), essence: String(e.essence || '').slice(0, 1500), unfinished_line: String(e.unfinished_line || '').slice(0, 400) })) : [];
+      if (es.length < 3 || es.some(e => !e.entry_id || !e.word)) return res.status(409).json({ error: 'session offer expired' });
+      const own = (await db.query(`SELECT id FROM dreams WHERE user_id=$1 AND id = ANY($2)`, [req.userId, es.map(e => e.entry_id)])).rows.length;
+      if (own < 3) return res.status(409).json({ error: 'session offer expired' });
+      v = { pattern: pat, count: parseInt(o.count) || 2, pattern_name: _cleanName(o.pattern_name), tradition: _TRADITIONS.includes(o.tradition) ? o.tradition : 'Alchemical', unfinished_entries: es };
+    }
     const ents = v.unfinished_entries;
     const idx = ents.findIndex(e => e.entry_id === b.selected_entry_id);
     if (idx < 0) return res.status(400).json({ error: 'unknown entry' });
