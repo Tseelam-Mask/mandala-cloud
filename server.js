@@ -1564,6 +1564,14 @@ async function _llm(model, system, messages, maxTokens, temperature) {
 function _json(s) { try { const m = String(s || '').match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : null; } catch (e) { return null; } }
 function _terrOf(a) { const s = String(a || '').toLowerCase(); for (const k of Object.keys(_TERR_OF)) if (s.includes(k)) return _TERR_OF[k]; return null; }
 function _normSym(s) { return String(s || '').toLowerCase().trim().replace(/^(a|an|the|my|your|his|her|their|our)\s+/, '').replace(/\s+/g, ' '); }
+// "king cobra", "a cobra" and "cobras" are one image: group by the final noun, singular
+function _headSym(s) {
+  const n = _normSym(s); const w = n.split(' '); let h = w[w.length - 1] || '';
+  if (/ies$/.test(h) && h.length > 4) h = h.slice(0, -3) + 'y';
+  else if (/(ches|shes|sses|xes)$/.test(h)) h = h.slice(0, -2);
+  else if (/[^s]s$/.test(h) && h.length > 3) h = h.slice(0, -1);
+  return h.length >= 3 ? h : n;
+}
 function _cleanFigure(f) {
   f = String(f || '').split(/\s+(?:as|in|at|when|who|during|before|after|with)\s+|[—–:;(,]/i)[0].trim();
   const w = f.split(/\s+/).slice(0, 4).join(' ');
@@ -1591,7 +1599,7 @@ async function _patternMap(userId) {
   const r = await db.query(`SELECT entry_id, symbol, alchemical, created_at FROM symbol_index WHERE user_id=$1`, [userId]);
   const m = new Map();
   for (const row of r.rows) {
-    const k = _normSym(row.symbol);
+    const k = _headSym(row.symbol);
     if (!k || k.length < 3) continue;
     if (!m.has(k)) m.set(k, { key: k, entries: new Map() });
     const e = m.get(k).entries;
@@ -1604,7 +1612,7 @@ async function _persistentSymbols(userId) {
   const r = await db.query(`SELECT record FROM map_reading_sessions WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 20`, [userId]).catch(() => ({ rows: [] }));
   const c = {};
   r.rows.forEach(x => {
-    const seen = new Set((x.record && x.record.symbols_discussed || []).map(s => _normSym(typeof s === 'string' ? s : (s && (s.symbol || s.name)) || '')));
+    const seen = new Set((x.record && x.record.symbols_discussed || []).map(s => _headSym(typeof s === 'string' ? s : (s && (s.symbol || s.name)) || '')));
     seen.forEach(k => { if (k) c[k] = (c[k] || 0) + 1; });
   });
   return new Set(Object.keys(c).filter(k => c[k] >= 2));
