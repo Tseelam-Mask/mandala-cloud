@@ -1916,7 +1916,7 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
     if (!s || s.abandoned || (s.completed && !s.card_id)) return res.status(409).json({ error: 'session is closed' });
     const ex = (s.exchange || []).concat([{ role: 'user', content: message }]);
     const turns = ex.filter(m => m.role === 'user').length;
-    const ending = ex.length + 1 >= 12 && !s.recognition_turn;   // twelve messages without recognition: close honestly
+    const ending = false;   // the conversation never closes on the person; a card is given after sustained engagement
     const convo = [{ role: 'user', content: _sessionContext(s) + '\n\n(The exchange begins with your question to them.)' },
       { role: 'assistant', content: s.question }].concat(ex.slice(-14));
     const sil = await _silentContext(req.userId, s);
@@ -1926,7 +1926,8 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
     reply = (reply && reply.trim()) || 'Stay with that a moment. I am listening.';
     ex.push({ role: 'assistant', content: reply });
     let recognition = 'not yet', recTurn = 0, signal = '';
-    if (!ending && turns >= 2 && !s.recognition_turn) {
+    if (turns >= 5 && !s.recognition_turn) { recognition = 'yes'; recTurn = turns; signal = message; }   // five replies in: they have been in it long enough
+    else if (turns >= 2 && !s.recognition_turn) {
       const tr = `GUIDE'S QUESTION: ${s.question}\n` + ex.map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
       const v = await _llm('claude-haiku-4-5', _JUDGE_SYSTEM, tr, 8);
       if (v && /^\s*yes/i.test(v)) { recognition = 'yes'; recTurn = turns; signal = message; }
