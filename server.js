@@ -165,6 +165,11 @@ async function initDB() {
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_data TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_credit TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS image_flagged BOOLEAN DEFAULT FALSE;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS integration_phrase TEXT;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS integration_status TEXT;
+    ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS checkin_response TEXT;
+    ALTER TABLE card_sessions ADD COLUMN IF NOT EXISTS entry_word_sources JSONB;
+    ALTER TABLE card_sessions ADD COLUMN IF NOT EXISTS unfinished_line_context TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS pattern_universal TEXT;
     ALTER TABLE collection_cards ADD COLUMN IF NOT EXISTS sky JSONB;
     CREATE INDEX IF NOT EXISTS collection_cards_user_territory ON collection_cards (user_id, territory, earned_at DESC);
@@ -1617,6 +1622,24 @@ async function _persistentSymbols(userId) {
   });
   return new Set(Object.keys(c).filter(k => c[k] >= 2));
 }
+// What the Integrate stage recorded about an entry: a plan, its phrases, and whether the 21-day check-in returned.
+function _integ(st) {
+  st = st || {};
+  const plan = String(st.integrate || '').trim();
+  const at = st.integrateAt ? new Date(st.integrateAt).getTime() : 0;
+  const phrases = Array.isArray(st.affirmations) ? st.affirmations.map(x => String(x).trim()).filter(Boolean).slice(0, 7) : [];
+  const ci = st.checkin && String(st.checkin.response || '').trim() ? String(st.checkin.response).trim() : '';
+  return { plan, phrases, checkin: ci, status: !plan ? 'none' : ci ? (st.individuate ? 'finished' : 'lived') : 'planned',
+    context: !plan ? 'no_plan' : ci ? 'plan_lived' : 'plan_no_checkin', oldPlan: !!(plan && !ci && at && Date.now() - at > 21 * 86400000) };
+}
+// Recurring = three or more entries, and still alive: seen in the last 90 days, or spread across periods more than 60 days apart.
+function _distributed(p) {
+  const d = p.entries.map(e => new Date(e.date).getTime()).filter(Boolean).sort((a, b) => a - b);
+  if (d.length < 3) return false;
+  if (Date.now() - d[d.length - 1] < 90 * 86400000) return true;
+  for (let i = 1; i < d.length; i++) if (d[i] - d[i - 1] > 60 * 86400000) return true;
+  return false;
+}
 // Opening logic: persistent thread → recent surface → longest waiting
 async function _selectPattern(userId) {
   const pm = await _patternMap(userId);
@@ -1625,7 +1648,7 @@ async function _selectPattern(userId) {
   const cool = (await db.query(`SELECT pattern_symbol FROM card_sessions WHERE user_id=$1 AND card_id IS NULL AND (completed=TRUE OR abandoned=TRUE) AND started_at > NOW() - ($2 || ' hours')::interval`, [userId, String(process.env.CARDS_REST_HOURS || 6)])).rows.map(r => _normSym(r.pattern_symbol));
   const rested = new Set(cool);
   const day = 86400000, now = Date.now();
-  const all = Array.from(pm.values()).map(p => ({ key: p.key, count: p.entries.size, entries: Array.from(p.entries.values()) })).filter(p => p.count >= 2 && !rested.has(p.key));
+  const all = Array.from(pm.values()).map(p => ({ key: p.key, count: p.entries.size, entries: Array.from(p.entries.values()) })).filter(p => p.count >= 3 && !rested.has(p.key) && _distributed(p));
   const free = (p, days) => !lastCard[p.key] || now - lastCard[p.key] > days * day;
   const persistent = await _persistentSymbols(userId);
   let pick = all.filter(p => persistent.has(p.key) && !lastCard[p.key]).sort((a, b) => b.count - a.count)[0];
@@ -1637,43 +1660,40 @@ async function _selectPattern(userId) {
   return pick || null;
 }
 
-// Entries where something was avoided or left unaddressed — the deeper question never asked
+// The unfinished pool: entries opened and not carried. No plan; a plan 21+ days old with no check-in; an open question; or something avoided.
 const _AVOID_W = { avoided: 3, never_addressed: 3, observed_not_engaged: 1 };
 const _INTENS = { high: 3, medium: 2, low: 1 };
 async function _selectUnfinished(userId) {
   const done = new Set((await db.query(`SELECT selected_entry_id FROM card_sessions WHERE user_id=$1 AND card_id IS NOT NULL AND selected_entry_id IS NOT NULL`, [userId])).rows.map(r => r.selected_entry_id));
   const cool = new Set((await db.query(`SELECT pattern_symbol FROM card_sessions WHERE user_id=$1 AND card_id IS NULL AND (completed=TRUE OR abandoned=TRUE) AND started_at > NOW() - ($2 || ' hours')::interval`, [userId, String(process.env.CARDS_REST_HOURS || 6)])).rows.map(r => _headSym(r.pattern_symbol)));
-  const rows = (await db.query(`SELECT id, date, created_at, stages FROM dreams WHERE user_id=$1 AND stages IS NOT NULL ORDER BY created_at DESC LIMIT 400`, [userId]).catch(() => ({ rows: [] }))).rows;
-  const best = new Map();
+  const rows = (await db.query(`SELECT id, date, created_at, stages FROM dreams WHERE user_id=$1 AND stages IS NOT NULL ORDER BY created_at ASC LIMIT 400`, [userId]).catch(() => ({ rows: [] }))).rows;
+  const out = [];
   for (const r of rows) {
     if (done.has(r.id)) continue;
     const st = r.stages || {}; const m = st.memoryRecord || {};
-    if (!String(st.journal || '').trim()) continue;
-    const items = [];
+    if (String(st.journal || '').trim().length < 20) continue;
+    const ig = _integ(st);
+    if (ig.checkin) continue;                                   // finished: it was met, carried and reported
+    const openQ = Array.isArray(m.open_questions) && m.open_questions.length > 0;
+    let avoided = null, best = 0;
     (Array.isArray(m.images) ? m.images : []).forEach(i => {
       if (!i || !i.symbol) return;
       const w = _AVOID_W[String(i.engagement_level || '').toLowerCase()]; if (!w) return;
       const ei = Number(i.emotional_intensity) || _INTENS[String(i.intensity || '').toLowerCase()] || 1;
       if (w === 1 && ei < 3) return;
-      items.push({ symbol: i.symbol, score: w * (1 + ei / 2) + (i.somatic_charge ? 1 : 0) });
+      const sc = w * (1 + ei / 2) + (i.somatic_charge ? 1 : 0);
+      if (sc > best && !cool.has(_headSym(i.symbol))) { best = sc; avoided = i.symbol; }
     });
-    (Array.isArray(m.figures) ? m.figures : []).forEach(f => { if (f && f.name && String(f.relationship_state || '').toLowerCase() === 'avoided') items.push({ symbol: f.name, score: 4 }); });
-    items.sort((a, b) => b.score - a.score);
-    const top = items.find(x => !cool.has(_headSym(x.symbol)));
-    if (top) best.set(r.id, { entryId: r.id, date: r.created_at || r.date, n: top.score, symbol: top.symbol });
+    (Array.isArray(m.figures) ? m.figures : []).forEach(f => { if (f && f.name && String(f.relationship_state || '').toLowerCase() === 'avoided' && 4 > best) { best = 4; avoided = f.name; } });
+    const flagged = openQ || !!avoided;
+    if (!(!ig.plan || ig.oldPlan || flagged)) continue;           // a recent plan still has time to be lived
+    const age = Math.max(0, (Date.now() - new Date(r.created_at || r.date).getTime()) / 86400000) || 0;
+    out.push({ entryId: r.id, date: r.created_at || r.date, n: (flagged ? 1e6 : 0) + age, symbol: avoided || '' });
   }
-  let ranked = Array.from(best.values()).sort((a, b) => b.n - a.n);
-  if (!ranked.length) {
-    // Entries that were never mapped: still, something in the longest recent ones is unfinished.
-    const raw = rows.filter(r => !done.has(r.id) && String((r.stages || {}).journal || '').trim().length >= 60)
-      .slice(0, 12).map(r => ({ entryId: r.id, date: r.created_at || r.date, n: Math.min(String(r.stages.journal).length / 200, 8), symbol: '' }))
-      .sort((a, b) => b.n - a.n);
-    if (raw.length < 2) return null;
-    return { kind: 'unfinished', key: 'unsaid', count: raw.length, entries: raw.slice(0, 3) };
-  }
-  const top3 = ranked.slice(0, 3);
-  const key = _headSym(top3[0].symbol);
-  return { kind: 'unfinished', key, count: ranked.filter(e => _headSym(e.symbol) === key).length, entries: top3 };
+  if (!out.length) return null;
+  out.sort((a, b) => b.n - a.n);                                // the thing that has been waiting longest
+  const key = out[0].symbol ? _headSym(out[0].symbol) : 'unsaid';
+  return { kind: 'unfinished', key, count: out.length, entries: out.slice(0, 12) };
 }
 const _ENG = { high: 3, strong: 3, medium: 2, moderate: 2, low: 1 };
 async function _entryFacts(userId, entryId, key) {
@@ -1685,7 +1705,8 @@ async function _entryFacts(userId, entryId, key) {
   const eng = Math.max(0, ...mine.map(i => _ENG[String(i.engagement_level || '').toLowerCase()] || 0));
   let text = String(st.journal || '').trim();
   if (!text) text = imgs.map(i => i && i.symbol).filter(Boolean).join('; ');
-  return { title: row.title, text: text.slice(0, 1600), eng };
+  const oq = (Array.isArray(m.open_questions) ? m.open_questions : []).map(x => String(x).trim()).filter(Boolean).slice(0, 3);
+  return { title: row.title, text: text.slice(0, 1600), eng, integ: _integ(st), openq: oq };
 }
 const _openCache = new Map();
 async function _openPayload(userId, pat) {
@@ -1702,13 +1723,26 @@ async function _openPayload(userId, pat) {
   take(live.filter(e => !used.has(e.entryId)).sort((a, b) => b.n - a.n).concat(live.slice().sort((a, b) => b.n - a.n)));
   take(live.slice().sort((a, b) => new Date(b.date) - new Date(a.date)));
   take(live.slice().sort((a, b) => facts[b.entryId].eng - facts[a.entryId].eng));
-  const list = chosen.map((e, i) => `ENTRY ${i + 1} (id ${e.entryId}, ${String(e.date).slice(0, 10)})\n${facts[e.entryId].text}`).join('\n\n');
+  // each word may come from a different layer: the dream image, an integration phrase, or a question left open
+  const usedL = new Set();
+  const layers = chosen.map(e => {
+    const f = facts[e.entryId]; const opts = [];
+    if (f.integ.phrases.length) opts.push('phrase');
+    if (f.openq.length) opts.push('question');
+    opts.push('dream');
+    const L = opts.find(o => !usedL.has(o)) || 'dream'; usedL.add(L); return L;
+  });
+  const LNAME = { dream: 'the dream or journal image', phrase: 'one of the integration phrases', question: 'one of the open questions' };
+  const STAT = { no_plan: 'no integration plan was ever made, so the unfinished line points to what the entry opened and did not complete', plan_no_checkin: 'an integration plan was made but nothing was recorded afterward, so the unfinished line points, never accusingly, to the gap between intention and evidence of living', plan_lived: 'the plan was lived and reported, so the unfinished line points toward depth, something met here that is still returning' };
+  const list = chosen.map((e, i) => { const f = facts[e.entryId];
+    return `ENTRY ${i + 1} (id ${e.entryId}, ${String(e.date).slice(0, 10)})\nDRAW THE WORD FROM: ${LNAME[layers[i]]}\nPLAN STATUS: ${STAT[f.integ.context]}\n${f.text}` +
+      (f.integ.phrases.length ? `\nINTEGRATION PHRASES: ${f.integ.phrases.join(' | ')}` : '') + (f.openq.length ? `\nOPEN QUESTIONS: ${f.openq.join(' | ')}` : ''); }).join('\n\n');
   const unf = pat.kind === 'unfinished';
   const sys = `You prepare three fragments from a person's own dream-and-journal entries, ${unf ? 'chosen because in each something was avoided, left unaddressed or never fully entered, so that the deeper question was never asked' : 'all connected by one recurring image'}. Return JSON only.
 For each entry produce:
-- "word": a single word or very short phrase (max 5 words) lifted from or sharply true to that entry — the one carrying the most unresolved weight. Specific, like a fragment of something larger. If an entry appears twice, use different words.
+- "word": a single word or very short phrase lifted from or sharply true to that entry, taken from the layer named by DRAW THE WORD FROM (a dream image: max 5 words; a phrase or question: the most alive fragment of it, max 8 words, keeping its own voice). The one carrying the most unresolved weight. Specific, like a fragment of something larger. If an entry appears twice, use different words.
 - "essence": two to four sentences that carry the living core of the entry, in the entry's own voice (keep the first person where it is there). Nothing invented.
-- "unfinished_line": one quiet sentence that names what the entry approached but did not complete${unf ? ', the deeper question it left unasked' : ''}. It does not interpret.
+- "unfinished_line": one quiet sentence that names what the entry approached but did not complete${unf ? ', the deeper question it left unasked' : ''}. It does not interpret. Follow that entry's PLAN STATUS for what the line points toward; never accuse, and never name a plan or a check-in.
 Also "pattern_name": a short name (two to four words) for this specific pattern as it lives in THIS person's entries — concrete, drawn from what actually recurs, e.g. "The Locked Door" or "The Rubber Snake". It must not be an archetype or psychology term (never Shadow, Anima, Animus, Self, Persona, Hero, Mother, Trickster, Child) and must not be a bare common noun.
 Also "tradition": the cultural tradition whose lore genuinely carries this image, chosen only from: ${_TRADITIONS.join(', ')}. If nothing connects honestly, "Alchemical".
 Also "symbol": one or two words naming the central image or thread (lowercase).
@@ -1719,7 +1753,7 @@ Format: {"pattern_name":"","symbol":"","tradition":"","entries":[{"word":"","ess
     kind: unf ? 'unfinished' : 'recurring', pattern: (unf && pat.key === 'unsaid' && _headSym(out.symbol).length >= 3) ? _headSym(out.symbol) : pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
     pattern_name: _cleanName(out.pattern_name),
     tradition: _TRADITIONS.includes(out.tradition) ? out.tradition : 'Alchemical',
-    unfinished_entries: chosen.map((e, i) => ({ entry_id: e.entryId, word: String(out.entries[i].word || '').trim(), essence: String(out.entries[i].essence || '').trim(), unfinished_line: String(out.entries[i].unfinished_line || '').trim() }))
+    unfinished_entries: chosen.map((e, i) => ({ layer: layers[i], context: facts[e.entryId].integ.context, entry_id: e.entryId, word: String(out.entries[i].word || '').trim(), essence: String(out.entries[i].essence || '').trim(), unfinished_line: String(out.entries[i].unfinished_line || '').trim() }))
   };
   if (v.unfinished_entries.some(x => !x.word || !x.essence || !x.unfinished_line)) return null;
   _openCache.set(ck, { t: Date.now(), v });
@@ -1749,12 +1783,10 @@ app.get('/api/cards/session/open', authMiddleware, async (req, res) => {
     await db.query(`UPDATE card_sessions SET abandoned=TRUE WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE AND started_at < NOW() - INTERVAL '48 hours'`, [req.userId]);
     const act = (await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE ORDER BY started_at DESC LIMIT 1`, [req.userId])).rows[0];
     if (act) return res.json({ success: true, active: _sessionPublic(act) });
-    const last = (await db.query(`SELECT open_payload->>'kind' AS kind FROM card_sessions WHERE user_id=$1 ORDER BY started_at DESC LIMIT 1`, [req.userId])).rows[0];
     const [rec, unf] = await Promise.all([_selectPattern(req.userId), _selectUnfinished(req.userId)]);
-    // alternate: a recurring image, then something left unfinished, so neither crowds out the other
-    const order = (last && last.kind !== 'unfinished') ? [unf, rec] : [rec, unf];
+    // a living recurring pattern opens first; when none is left, the thing that has waited longest
     let v = null;
-    for (const p of order) { if (!p) continue; v = await _openPayload(req.userId, p); if (v) break; }
+    for (const p of [rec, unf]) { if (!p) continue; v = await _openPayload(req.userId, p); if (v) break; }
     if (!v) {
       const c = (await db.query(`SELECT (SELECT COUNT(*) FROM dreams WHERE user_id=$1) AS entries, (SELECT COUNT(*) FROM symbol_index WHERE user_id=$1) AS idx`, [req.userId])).rows[0];
       console.log('cards open: nothing to offer', JSON.stringify({ user: req.userId, entries: c.entries, symbol_rows: c.idx, recurring: !!rec, unfinished: !!unf }));
@@ -1857,7 +1889,7 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
     if (!v) {
       // The server restarted or the offer aged out: rebuild it from what the client was showing.
       const o = b.offer || {};
-      const es = Array.isArray(o.entries) ? o.entries.slice(0, 3).map(e => ({ entry_id: String(e.entry_id || ''), word: String(e.word || '').slice(0, 80), essence: String(e.essence || '').slice(0, 1500), unfinished_line: String(e.unfinished_line || '').slice(0, 400) })) : [];
+      const es = Array.isArray(o.entries) ? o.entries.slice(0, 3).map(e => ({ entry_id: String(e.entry_id || ''), word: String(e.word || '').slice(0, 80), essence: String(e.essence || '').slice(0, 1500), unfinished_line: String(e.unfinished_line || '').slice(0, 400), layer: ['dream', 'phrase', 'question'].includes(e.layer) ? e.layer : 'dream', context: ['no_plan', 'plan_no_checkin', 'plan_lived'].includes(e.context) ? e.context : 'no_plan' })) : [];
       if (es.length < 3 || es.some(e => !e.entry_id || !e.word)) return res.status(409).json({ error: 'session offer expired' });
       const own = (await db.query(`SELECT id FROM dreams WHERE user_id=$1 AND id = ANY($2)`, [req.userId, es.map(e => e.entry_id)])).rows.length;
       if (own < 3) return res.status(409).json({ error: 'session offer expired' });
@@ -1876,9 +1908,10 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
     if (!q || q.length < 8 || q.length > 200) q = `Where were you standing when "${sel.word}" first came?`;
     const r = await db.query(
       `INSERT INTO card_sessions (user_id, pattern_symbol, pattern_count, entry_word_one, entry_word_two, entry_word_three, selected_entry_id, selected_word,
-         entry_essence, unfinished_line, question, exchange, open_payload)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'[]',$12) RETURNING id`,
-      [req.userId, v.pattern, v.count, ents[0].word, ents[1].word, ents[2].word, sel.entry_id, sel.word, sel.essence, sel.unfinished_line, q, JSON.stringify(v)]);
+         entry_essence, unfinished_line, question, exchange, open_payload, entry_word_sources, unfinished_line_context)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'[]',$12,$13,$14) RETURNING id`,
+      [req.userId, v.pattern, v.count, ents[0].word, ents[1].word, ents[2].word, sel.entry_id, sel.word, sel.essence, sel.unfinished_line, q, JSON.stringify(v),
+       JSON.stringify({ word_one: ents[0].layer || 'dream', word_two: ents[1].layer || 'dream', word_three: ents[2].layer || 'dream' }), sel.context || null]);
     res.json({ success: true, session_id: r.rows[0].id, question: q });
   } catch (e) { console.error('cards start', e); res.status(500).json({ error: e.message }); }
 });
@@ -1947,7 +1980,7 @@ app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
 const _CONNECTION_RX = /\b(like you|just as you|this mirrors|mirrors your|similarly|as you did|as you have|your own)\b/i;
 async function _tradition(ctx, forceAlch) {
   const sys = `You choose whose story carries this pattern, for a depth-psychology record. Return JSON only:
-{"tradition":"","figure":"","moment":"","mirror":"","atmosphere":"","pattern_personal":"","pattern_universal":"","confidence":0.0}
+{"tradition":"","figure":"","moment":"","mirror":"","atmosphere":"","pattern_personal":"","pattern_universal":"","carried_index":0,"confidence":0.0}
 - tradition: one of ${_TRADITIONS.join(' | ')}${forceAlch ? ' — it MUST be "Alchemical"' : ''}.
 - figure: a real historical or well-attested mythological figure, never invented. The NAME ONLY, at most four words ("Arjuna", "Ramakrishna", "Odysseus") — no descriptions, no titles, no "as witnessed by".
 - moment: the specific moment from their story that mirrors the pattern, concrete.
@@ -1956,6 +1989,7 @@ async function _tradition(ctx, forceAlch) {
 - (write pattern_personal and pattern_universal in plain, ordinary words, no jargon)
 - pattern_personal: ONE sentence capturing how this symbol moved through this specific life over this period, drawn from the record.
 - pattern_universal: ONE plain sentence on what this kind of image has carried across humanity, in no particular tradition and without mentioning the person.
+- carried_index: if the context lists phrases they intended to carry, the number of the one most alive in relation to what just moved in this exchange; otherwise 0.
 - confidence: 0 to 1, how genuinely the tradition connects to the pattern, the entry or the record. If no honest connection exists, choose the tradition that best carries the universal expression, not the most exotic.
 Avoid repeating a figure or tradition already used for this pattern.`;
   return _json(await _llm('claude-haiku-4-5', sys, ctx, 500));
@@ -2029,7 +2063,9 @@ async function buildCard(userId, sid) {
   const top = (await db.query(`SELECT symbol, COUNT(DISTINCT entry_id) n FROM symbol_index WHERE user_id=$1 GROUP BY symbol ORDER BY n DESC LIMIT 6`, [userId])).rows.map(r => `${r.symbol} (${r.n})`).join(', ');
   const hint = (s.open_payload && s.open_payload.tradition) || 'Alchemical';
   const ex = (s.exchange || []).map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
-  const ctx = `${s.open_payload && s.open_payload.kind === 'unfinished' ? 'Thread left unfinished (avoided or never addressed)' : 'Pattern'}: ${s.pattern_symbol}${s.open_payload && s.open_payload.kind === 'unfinished' ? '' : ' (in ' + s.pattern_count + ' entries)'}\nTerritory now: ${terr}\nMost frequent symbols across their record: ${top}\nTradition suggested when the session opened: ${hint}\nThe entry that surfaced: ${s.entry_essence}\nAlready used for this pattern: ${prior.map(p => p.figure + ' / ' + p.tradition).join('; ') || 'nothing'}\n\nThe exchange:\n${ex}`;
+  const sel = (await db.query(`SELECT stages FROM dreams WHERE id=$1 AND user_id=$2`, [s.selected_entry_id, userId])).rows[0];
+  const ig = _integ(sel && sel.stages);
+  const ctx = `${s.open_payload && s.open_payload.kind === 'unfinished' ? 'Thread left unfinished (avoided or never addressed)' : 'Pattern'}: ${s.pattern_symbol}${s.open_payload && s.open_payload.kind === 'unfinished' ? '' : ' (in ' + s.pattern_count + ' entries)'}\nTerritory now: ${terr}\nMost frequent symbols across their record: ${top}\nTradition suggested when the session opened: ${hint}\nThe entry that surfaced: ${s.entry_essence}\nAlready used for this pattern: ${prior.map(p => p.figure + ' / ' + p.tradition).join('; ') || 'nothing'}${ig.phrases.length ? '\nPhrases they intended to carry from this entry: ' + ig.phrases.map((p, i) => (i + 1) + ') ' + p).join(' ') : ''}\n\nThe exchange:\n${ex}`;
   let t = await _tradition(ctx, false);
   if (!t || !t.figure || !t.moment || !_TRADITIONS.includes(t.tradition) || Number(t.confidence) < 0.45) {
     t = await _tradition(ctx, true) || {};
@@ -2053,14 +2089,18 @@ async function buildCard(userId, sid) {
   ]);
   const arrival = (lineRaw && lineRaw.trim().replace(/^["“”]+|["“”]+$/g, '')) || 'This arrived when you stopped describing it and recognized it as yours.';
   const name = (s.open_payload && s.open_payload.pattern_name) || _titleCase(s.pattern_symbol);
+  const ci = parseInt(t.carried_index, 10);
+  const carried = ig.phrases.length && ci >= 1 && ci <= ig.phrases.length ? ig.phrases[ci - 1] : (ig.phrases[0] || null);
   const skyRec = (await _silentContext(userId, s)).record;   // logged silently, never shown
   const ins = await db.query(
     `INSERT INTO collection_cards (user_id, pattern_symbol, pattern_key, pattern_personal, tradition, figure, historical_moment, mirror, story, image_pending,
-        style, atmosphere, territory, territory_color, entry_id, entry_essence, arrival_line, session_id, card_name, card_date, pattern_universal, sky)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING *`,
+        style, atmosphere, territory, territory_color, entry_id, entry_essence, arrival_line, session_id, card_name, card_date, pattern_universal, sky,
+        integration_phrase, integration_status, checkin_response)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING *`,
     [userId, s.pattern_symbol, card.pattern, card.personal, card.tradition, card.figure, card.moment, card.mirror, story,
      _TRAD_STYLE[card.tradition] || _TRAD_STYLE['Alchemical'], card.atmosphere, card.territory, _TERR_COLOR[card.territory], s.selected_entry_id, s.entry_essence, arrival, sid, name, _monthYear(),
-     String(t.pattern_universal || '').trim().slice(0, 300) || null, skyRec ? JSON.stringify(skyRec) : null]);
+     String(t.pattern_universal || '').trim().slice(0, 300) || null, skyRec ? JSON.stringify(skyRec) : null,
+     carried, ig.status, ig.checkin || null]);
   const row = ins.rows[0];
   await db.query(`UPDATE card_sessions SET card_id=$2, card_arrived_at=NOW(), completed=TRUE WHERE id=$1`, [sid, row.id]);
   // the image takes its time; the card does not wait for it
@@ -2074,7 +2114,8 @@ function _cardRow(r) {
     id: r.id, pattern: r.pattern_symbol, pattern_personal: r.pattern_personal, pattern_universal: r.pattern_universal || '', tradition: r.tradition, figure: r.figure, story: r.story,
     image: r.image_data || null, image_credit: r.image_credit || '', image_pending: !!r.image_pending && !r.image_failed, image_failed: !!r.image_failed,
     territory: r.territory, territory_color: r.territory_color, entry_essence: r.entry_essence, arrival_line: r.arrival_line,
-    earned_at: r.earned_at, card_name: r.card_name, card_date: r.card_date
+    earned_at: r.earned_at, card_name: r.card_name, card_date: r.card_date,
+    integration_phrase: r.integration_phrase || '', integration_status: r.integration_status || 'none', checked_in: !!r.checkin_response
   };
 }
 
