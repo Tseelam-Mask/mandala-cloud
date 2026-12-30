@@ -1637,6 +1637,37 @@ async function _selectPattern(userId) {
   return pick || null;
 }
 
+// Entries where something was avoided or left unaddressed — the deeper question never asked
+const _AVOID_W = { avoided: 3, never_addressed: 3, observed_not_engaged: 1 };
+const _INTENS = { high: 3, medium: 2, low: 1 };
+async function _selectUnfinished(userId) {
+  const done = new Set((await db.query(`SELECT selected_entry_id FROM card_sessions WHERE user_id=$1 AND card_id IS NOT NULL AND selected_entry_id IS NOT NULL`, [userId])).rows.map(r => r.selected_entry_id));
+  const cool = new Set((await db.query(`SELECT pattern_symbol FROM card_sessions WHERE user_id=$1 AND card_id IS NULL AND (completed=TRUE OR abandoned=TRUE) AND started_at > NOW() - ($2 || ' hours')::interval`, [userId, String(process.env.CARDS_REST_HOURS || 6)])).rows.map(r => _headSym(r.pattern_symbol)));
+  const rows = (await db.query(`SELECT id, date, created_at, stages FROM dreams WHERE user_id=$1 AND stages IS NOT NULL ORDER BY created_at DESC LIMIT 400`, [userId]).catch(() => ({ rows: [] }))).rows;
+  const best = new Map();
+  for (const r of rows) {
+    if (done.has(r.id)) continue;
+    const st = r.stages || {}; const m = st.memoryRecord || {};
+    if (!String(st.journal || '').trim()) continue;
+    const items = [];
+    (Array.isArray(m.images) ? m.images : []).forEach(i => {
+      if (!i || !i.symbol) return;
+      const w = _AVOID_W[String(i.engagement_level || '').toLowerCase()]; if (!w) return;
+      const ei = Number(i.emotional_intensity) || _INTENS[String(i.intensity || '').toLowerCase()] || 1;
+      if (w === 1 && ei < 3) return;
+      items.push({ symbol: i.symbol, score: w * (1 + ei / 2) + (i.somatic_charge ? 1 : 0) });
+    });
+    (Array.isArray(m.figures) ? m.figures : []).forEach(f => { if (f && f.name && String(f.relationship_state || '').toLowerCase() === 'avoided') items.push({ symbol: f.name, score: 4 }); });
+    items.sort((a, b) => b.score - a.score);
+    const top = items.find(x => !cool.has(_headSym(x.symbol)));
+    if (top) best.set(r.id, { entryId: r.id, date: r.created_at || r.date, n: top.score, symbol: top.symbol });
+  }
+  const ranked = Array.from(best.values()).sort((a, b) => b.n - a.n);
+  if (!ranked.length) return null;
+  const top3 = ranked.slice(0, 3);
+  const key = _headSym(top3[0].symbol);
+  return { kind: 'unfinished', key, count: ranked.filter(e => _headSym(e.symbol) === key).length, entries: top3 };
+}
 const _ENG = { high: 3, strong: 3, medium: 2, moderate: 2, low: 1 };
 async function _entryFacts(userId, entryId, key) {
   const r = await db.query(`SELECT title, stages FROM dreams WHERE id=$1 AND user_id=$2`, [entryId, userId]);
@@ -1665,18 +1696,19 @@ async function _openPayload(userId, pat) {
   take(live.slice().sort((a, b) => new Date(b.date) - new Date(a.date)));
   take(live.slice().sort((a, b) => facts[b.entryId].eng - facts[a.entryId].eng));
   const list = chosen.map((e, i) => `ENTRY ${i + 1} (id ${e.entryId}, ${String(e.date).slice(0, 10)})\n${facts[e.entryId].text}`).join('\n\n');
-  const sys = `You prepare three fragments from a person's own dream-and-journal entries, all connected by one recurring image. Return JSON only.
+  const unf = pat.kind === 'unfinished';
+  const sys = `You prepare three fragments from a person's own dream-and-journal entries, ${unf ? 'chosen because in each something was avoided, left unaddressed or never fully entered, so that the deeper question was never asked' : 'all connected by one recurring image'}. Return JSON only.
 For each entry produce:
 - "word": a single word or very short phrase (max 5 words) lifted from or sharply true to that entry — the one carrying the most unresolved weight. Specific, like a fragment of something larger. If an entry appears twice, use different words.
 - "essence": two to four sentences that carry the living core of the entry, in the entry's own voice (keep the first person where it is there). Nothing invented.
-- "unfinished_line": one quiet sentence that names what the entry approached but did not complete. It does not interpret.
+- "unfinished_line": one quiet sentence that names what the entry approached but did not complete${unf ? ', the deeper question it left unasked' : ''}. It does not interpret.
 Also "pattern_name": a short name (two to four words) for this specific pattern as it lives in THIS person's entries — concrete, drawn from what actually recurs, e.g. "The Locked Door" or "The Rubber Snake". It must not be an archetype or psychology term (never Shadow, Anima, Animus, Self, Persona, Hero, Mother, Trickster, Child) and must not be a bare common noun.
 Also "tradition": the cultural tradition whose lore genuinely carries this image, chosen only from: ${_TRADITIONS.join(', ')}. If nothing connects honestly, "Alchemical".
 Format: {"pattern_name":"","tradition":"","entries":[{"word":"","essence":"","unfinished_line":""},{...},{...}]}`;
-  const out = _json(await _llm('claude-haiku-4-5', sys, `Recurring image: "${pat.key}" (appears in ${pat.count} entries)\n\n${list}`, 1400));
+  const out = _json(await _llm('claude-haiku-4-5', sys, `${unf ? 'The thread left unfinished' : 'Recurring image'}: "${pat.key}" (${unf ? 'avoided or unaddressed in' : 'appears in'} ${pat.count} ${pat.count === 1 ? 'entry' : 'entries'})\n\n${list}`, 1400));
   if (!out || !Array.isArray(out.entries) || out.entries.length < 3) return null;
   const v = {
-    pattern: pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
+    kind: unf ? 'unfinished' : 'recurring', pattern: pat.key, count: pat.count, last_seen: String(pat.entries.map(e => e.date).sort().pop()).slice(0, 10),
     pattern_name: _cleanName(out.pattern_name),
     tradition: _TRADITIONS.includes(out.tradition) ? out.tradition : 'Alchemical',
     unfinished_entries: chosen.map((e, i) => ({ entry_id: e.entryId, word: String(out.entries[i].word || '').trim(), essence: String(out.entries[i].essence || '').trim(), unfinished_line: String(out.entries[i].unfinished_line || '').trim() }))
@@ -1697,7 +1729,7 @@ function _sessionPublic(r) {
     session_id: r.id, pattern: r.pattern_symbol, pattern_name: (r.open_payload && r.open_payload.pattern_name) || '', count: r.pattern_count, question: r.question, exchange: r.exchange || [],
     words: [r.entry_word_one, r.entry_word_two, r.entry_word_three],
     selected: { entry_id: r.selected_entry_id, word: r.selected_word, essence: r.entry_essence, unfinished_line: r.unfinished_line },
-    tradition: (r.open_payload && r.open_payload.tradition) || 'Alchemical',
+    tradition: (r.open_payload && r.open_payload.tradition) || 'Alchemical', kind: (r.open_payload && r.open_payload.kind) || 'recurring',
     entries: (r.open_payload && r.open_payload.unfinished_entries) || [],
     recognized: !!r.recognition_turn, card_id: r.card_id
   };
@@ -1708,9 +1740,12 @@ app.get('/api/cards/session/open', authMiddleware, async (req, res) => {
     await db.query(`UPDATE card_sessions SET abandoned=TRUE WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE AND started_at < NOW() - INTERVAL '48 hours'`, [req.userId]);
     const act = (await db.query(`SELECT * FROM card_sessions WHERE user_id=$1 AND completed=FALSE AND abandoned=FALSE ORDER BY started_at DESC LIMIT 1`, [req.userId])).rows[0];
     if (act) return res.json({ success: true, active: _sessionPublic(act) });
-    const pat = await _selectPattern(req.userId);
-    if (!pat) return res.json({ success: true, pattern: null });
-    const v = await _openPayload(req.userId, pat);
+    const last = (await db.query(`SELECT open_payload->>'kind' AS kind FROM card_sessions WHERE user_id=$1 ORDER BY started_at DESC LIMIT 1`, [req.userId])).rows[0];
+    const [rec, unf] = await Promise.all([_selectPattern(req.userId), _selectUnfinished(req.userId)]);
+    // alternate: a recurring image, then something left unfinished, so neither crowds out the other
+    const order = (last && last.kind !== 'unfinished') ? [unf, rec] : [rec, unf];
+    let v = null;
+    for (const p of order) { if (!p) continue; v = await _openPayload(req.userId, p); if (v) break; }
     if (!v) return res.json({ success: true, pattern: null });
     res.json({ success: true, ...v });
   } catch (e) { console.error('cards open', e); res.status(500).json({ error: e.message }); }
@@ -1813,7 +1848,7 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
       if (es.length < 3 || es.some(e => !e.entry_id || !e.word)) return res.status(409).json({ error: 'session offer expired' });
       const own = (await db.query(`SELECT id FROM dreams WHERE user_id=$1 AND id = ANY($2)`, [req.userId, es.map(e => e.entry_id)])).rows.length;
       if (own < 3) return res.status(409).json({ error: 'session offer expired' });
-      v = { pattern: pat, count: parseInt(o.count) || 2, pattern_name: _cleanName(o.pattern_name), tradition: _TRADITIONS.includes(o.tradition) ? o.tradition : 'Alchemical', unfinished_entries: es };
+      v = { kind: o.kind === 'unfinished' ? 'unfinished' : 'recurring', pattern: pat, count: parseInt(o.count) || 1, pattern_name: _cleanName(o.pattern_name), tradition: _TRADITIONS.includes(o.tradition) ? o.tradition : 'Alchemical', unfinished_entries: es };
     }
     const ents = v.unfinished_entries;
     const idx = ents.findIndex(e => e.entry_id === b.selected_entry_id);
@@ -1823,7 +1858,7 @@ app.post('/api/cards/session/start', authMiddleware, async (req, res) => {
     const dom = await _dominantTerritory(req.userId);
     const sil = await _silentContext(req.userId, { selected_entry_id: sel.entry_id, pattern_symbol: v.pattern, key: 'q' + sel.entry_id });
     let q = await _llm('claude-sonnet-4-6', _VOICE + '\n\n' + _QUESTION_SYSTEM,
-      (sil.block ? sil.block + '\n\n' : '') + `Pattern: ${v.pattern}, appears in ${v.count} entries.\nThe fragment the person chose: "${sel.word}"\nThe entry's living core: ${sel.essence}\nWhat was unfinished: ${sel.unfinished_line}\nTheir current territory: ${dom}`, 80, 0.9);
+      (sil.block ? sil.block + '\n\n' : '') + (v.kind === 'unfinished' ? `Thread left unfinished: ${v.pattern}. Something here was avoided or never addressed; the question should reach for the deeper question the entry left unasked.\n` : `Pattern: ${v.pattern}, appears in ${v.count} entries.\n`) + `The fragment the person chose: "${sel.word}"\nThe entry's living core: ${sel.essence}\nWhat was unfinished: ${sel.unfinished_line}\nTheir current territory: ${dom}`, 80, 0.9);
     q = q && q.trim().replace(/^["“”]+|["“”]+$/g, '').split('\n')[0].trim();
     if (!q || q.length < 8 || q.length > 200) q = `Where were you standing when "${sel.word}" first came?`;
     const r = await db.query(
@@ -1856,7 +1891,8 @@ Answer with exactly one of: yes / not yet`;
 const _cardGen = new Map();
 
 function _sessionContext(s) {
-  return `Recurring image: "${s.pattern_symbol}" (in ${s.pattern_count} entries). The entry they chose, in its own voice: ${s.entry_essence}\nWhat it left unfinished: ${s.unfinished_line}`;
+  const unf = s.open_payload && s.open_payload.kind === 'unfinished';
+  return `${unf ? 'Thread left unfinished' : 'Recurring image'}: "${s.pattern_symbol}" (${unf ? 'avoided or unaddressed' : 'in ' + s.pattern_count + ' entries'}). The entry they chose, in its own voice: ${s.entry_essence}\nWhat it left unfinished: ${s.unfinished_line}`;
 }
 app.post('/api/cards/session/exchange', authMiddleware, async (req, res) => {
   try {
@@ -1979,7 +2015,7 @@ async function buildCard(userId, sid) {
   const top = (await db.query(`SELECT symbol, COUNT(DISTINCT entry_id) n FROM symbol_index WHERE user_id=$1 GROUP BY symbol ORDER BY n DESC LIMIT 6`, [userId])).rows.map(r => `${r.symbol} (${r.n})`).join(', ');
   const hint = (s.open_payload && s.open_payload.tradition) || 'Alchemical';
   const ex = (s.exchange || []).map(m => (m.role === 'user' ? 'PERSON: ' : 'GUIDE: ') + m.content).join('\n');
-  const ctx = `Pattern: ${s.pattern_symbol} (in ${s.pattern_count} entries)\nTerritory now: ${terr}\nMost frequent symbols across their record: ${top}\nTradition suggested when the session opened: ${hint}\nThe entry that surfaced: ${s.entry_essence}\nAlready used for this pattern: ${prior.map(p => p.figure + ' / ' + p.tradition).join('; ') || 'nothing'}\n\nThe exchange:\n${ex}`;
+  const ctx = `${s.open_payload && s.open_payload.kind === 'unfinished' ? 'Thread left unfinished (avoided or never addressed)' : 'Pattern'}: ${s.pattern_symbol}${s.open_payload && s.open_payload.kind === 'unfinished' ? '' : ' (in ' + s.pattern_count + ' entries)'}\nTerritory now: ${terr}\nMost frequent symbols across their record: ${top}\nTradition suggested when the session opened: ${hint}\nThe entry that surfaced: ${s.entry_essence}\nAlready used for this pattern: ${prior.map(p => p.figure + ' / ' + p.tradition).join('; ') || 'nothing'}\n\nThe exchange:\n${ex}`;
   let t = await _tradition(ctx, false);
   if (!t || !t.figure || !t.moment || !_TRADITIONS.includes(t.tradition) || Number(t.confidence) < 0.45) {
     t = await _tradition(ctx, true) || {};
